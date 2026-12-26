@@ -1,19 +1,31 @@
-import { type ErrorDetails, HTTPError } from "../../error.ts";
+import { type ErrorDetails, type ErrorInput, HTTPError } from "../../error.ts";
 
 import type { ServerRequest } from "srvx";
-import type { StandardSchemaV1, FailureResult, InferOutput, Issue } from "./standard-schema.ts";
+import type {
+  StandardSchemaV1,
+  FailureResult,
+  InferOutput,
+  Issue,
+  Result,
+} from "./standard-schema.ts";
 import { EmptyObject } from "./obj.ts";
 
 export type ValidateResult<T> = T | true | false | void;
 
-export type ValidateFunction<T, Schema extends StandardSchemaV1 = StandardSchemaV1<any, T>> =
-  | Schema
+export type ValidateFunction<T, TSchema extends StandardSchemaV1 = StandardSchemaV1<any, T>> =
+  | TSchema
   | ((data: unknown) => ValidateResult<T> | Promise<ValidateResult<T>>);
 
 export type ValidateIssues = ReadonlyArray<Issue>;
 
-export type OnValidateError<Source extends string = string> = (
-  result: FailureResult & { _source?: Source },
+/**
+ * Customize the HTTPError when a schema reports issues or a validation function returns `false`.
+ * `defineValidatedHandler` and `defineRoute` also pass the request part that failed as `_source`.
+ * Return an HTTPError to throw it unchanged, or supply details such as `status`, `data` and `body`.
+ * `data` and `body` are sent to the client as returned.
+ */
+export type OnValidateError<TSource extends string = string> = (
+  result: FailureResult & { _source?: TSource },
 ) => ErrorDetails;
 
 const VALIDATION_FAILED = "Validation failed";
@@ -27,11 +39,11 @@ const VALIDATION_FAILED = "Validation failed";
  * @returns A Promise that resolves with the validated data if it passes validation, meaning the validation function does not throw and returns a value other than false.
  * @throws {ValidationError} If the validation function returns false or throws an error.
  */
-export async function validateData<Schema extends StandardSchemaV1>(
+export async function validateData<TSchema extends StandardSchemaV1>(
   data: unknown,
-  fn: Schema,
+  fn: TSchema,
   options?: { onError?: OnValidateError },
-): Promise<InferOutput<Schema>>;
+): Promise<InferOutput<TSchema>>;
 export async function validateData<T>(
   data: unknown,
   fn: (data: unknown) => ValidateResult<T> | Promise<ValidateResult<T>>,
@@ -43,7 +55,8 @@ export async function validateData<T>(
   options?: { onError?: OnValidateError },
 ): Promise<T> {
   if ("~standard" in fn) {
-    const result = await fn["~standard"].validate(data);
+    const output = normalizeResult(fn["~standard"].validate(data));
+    const result = output instanceof Promise ? await output : output;
     if (result.issues) {
       throw createValidationError(
         options?.onError?.(result) || {
@@ -56,7 +69,8 @@ export async function validateData<T>(
   }
 
   try {
-    const res = await fn(data);
+    const output = normalizeResult(fn(data));
+    const res = output instanceof Promise ? await output : output;
     if (res === false) {
       throw createValidationError(
         options?.onError?.({
@@ -64,52 +78,36 @@ export async function validateData<T>(
         }) || { message: VALIDATION_FAILED },
       );
     }
-    if (res === true) {
+    if (res === true || res === undefined) {
       return data as T;
     }
-    return res ?? (data as T);
+    return res;
   } catch (error) {
-    throw createValidationError(error as Error);
+    throw createValidationError(error as Error, { thrown: true });
   }
+}
+
+export function validateHeaders(
+  req: ServerRequest,
+  schema: StandardSchemaV1,
+  onError?: OnValidateError,
+): void | Promise<void> {
+  return validateSource("headers", Object.fromEntries(req.headers), schema, onError, (headers) => {
+    for (const [key, value] of Object.entries(headers)) {
+      req.headers.set(key, value);
+    }
+  });
 }
 
 // prettier-ignore
 const reqBodyKeys = /* @__PURE__ */ new Set(["body", "text", "formData", "arrayBuffer"]);
 
-export async function validatedRequest<
-  RequestBody extends StandardSchemaV1,
-  RequestHeaders extends StandardSchemaV1,
->(
+export function validatedRequest(
   req: ServerRequest,
-  validate: {
-    body?: RequestBody;
-    headers?: RequestHeaders;
-    onError?: OnValidateError;
-  },
-): Promise<ServerRequest> {
-  // Validate Headers
-  if (validate.headers) {
-    const validatedheaders = await validateSource(
-      "headers",
-      Object.fromEntries(req.headers.entries()),
-      validate.headers as StandardSchemaV1<Record<string, string>>,
-      validate.onError,
-    );
-    for (const [key, value] of Object.entries(validatedheaders)) {
-      req.headers.set(key, value);
-    }
-  }
-
-  if (!validate.body) {
-    return req;
-  }
-
-  // Create proxy for lazy body validation
+  validate: { body?: StandardSchemaV1; onError?: OnValidateError },
+): ServerRequest {
   return new Proxy(req, {
     get(_target, prop: keyof ServerRequest) {
-      // This proxy is only created when `validate.body` is set (the function
-      // returns the unwrapped request above otherwise), so the body checks
-      // always apply here — no inner `if (validate.body)` guard is needed.
       if (prop === "json") {
         return function _validatedJson() {
           return req
@@ -130,7 +128,7 @@ export async function validatedRequest<
             .then((result) => {
               if (result.issues) {
                 throw createValidationError(
-                  validate.onError?.({ _source: "body", ...result }) || {
+                  validate.onError?.({ ...result, _source: "body" }) || {
                     message: VALIDATION_FAILED,
                     issues: result.issues,
                   },
@@ -150,17 +148,11 @@ export async function validatedRequest<
   });
 }
 
-export async function validatedURL(
+export function validateQuery(
   url: URL,
-  validate: {
-    query?: StandardSchemaV1;
-    onError?: OnValidateError;
-  },
-): Promise<URL> {
-  if (!validate.query) {
-    return url;
-  }
-
+  schema: StandardSchemaV1,
+  onError?: OnValidateError,
+): void | Promise<void> {
   // `Object.fromEntries(url.searchParams)` keeps only the last value for repeated keys.
   // Collect them as arrays (same shape as `getQuery`) to feed validators the full query.
   const query: Record<string, string | string[]> = new EmptyObject();
@@ -175,59 +167,76 @@ export async function validatedURL(
     }
   }
 
-  const validatedQuery = await validateSource(
-    "query",
-    query,
-    validate.query as StandardSchemaV1<Record<string, string | string[]>>,
-    validate.onError,
-  );
-
-  for (const [key, value] of Object.entries(validatedQuery)) {
-    if (Array.isArray(value)) {
-      url.searchParams.delete(key);
-      for (const item of value) {
-        url.searchParams.append(key, String(item));
+  return validateSource("query", query, schema, onError, (validatedQuery) => {
+    for (const [key, value] of Object.entries(validatedQuery)) {
+      if (Array.isArray(value)) {
+        url.searchParams.delete(key);
+        for (const item of value) {
+          url.searchParams.append(key, String(item));
+        }
+      } else {
+        url.searchParams.set(key, String(value));
       }
-    } else {
-      url.searchParams.set(key, String(value));
     }
-  }
-
-  return url;
+  });
 }
 
-async function validateSource<Source extends "headers" | "query", T = unknown>(
-  source: Source,
-  data: unknown,
-  fn: StandardSchemaV1<T>,
-  onError?: OnValidateError,
-): Promise<T> {
-  const result = await fn["~standard"].validate(data);
-  if (result.issues) {
-    throw createValidationError(
-      onError?.({ _source: source, ...result }) || {
-        message: VALIDATION_FAILED,
-        issues: result.issues,
-      },
-    );
-  }
-  return result.value;
-}
-
-function createValidationError(cause: Error | HTTPError | ErrorDetails | FailureResult) {
-  return HTTPError.isError(cause)
-    ? cause
-    : new HTTPError({
-        cause,
-        status: (cause as HTTPError)?.status || 400,
-        statusText: (cause as HTTPError)?.statusText || VALIDATION_FAILED,
-        message: (cause as HTTPError)?.message || VALIDATION_FAILED,
-        data: {
-          issues: (cause as FailureResult)?.issues,
-          message:
-            cause instanceof Error
-              ? VALIDATION_FAILED
-              : (cause as ErrorDetails)?.message || VALIDATION_FAILED,
+function validateSource<T>(
+  source: "headers" | "query",
+  data: T,
+  schema: StandardSchemaV1,
+  onError: OnValidateError | undefined,
+  apply: (value: T) => void,
+): void | Promise<void> {
+  const finish = (result: Result<unknown>) => {
+    if (result.issues) {
+      throw createValidationError(
+        onError?.({ ...result, _source: source }) || {
+          message: VALIDATION_FAILED,
+          issues: result.issues,
         },
-      });
+      );
+    }
+    const value = normalizeResult(result.value as T | Promise<T>);
+    return value instanceof Promise ? value.then(apply) : apply(value);
+  };
+
+  const result = normalizeResult(schema["~standard"].validate(data));
+  return result instanceof Promise ? result.then(finish) : finish(result);
+}
+
+// Normalize foreign promises and thenables without reading a `then` getter twice.
+function normalizeResult<T>(value: T | Promise<T>): T | Promise<T> {
+  if (value instanceof Promise) return value;
+  const then = (value as PromiseLike<T>)?.then;
+  if (typeof then !== "function") return value;
+  // oxlint-disable-next-line unicorn/no-thenable -- let Promise.resolve schedule the captured method
+  return Promise.resolve({ then: then.bind(value) });
+}
+
+function createValidationError(cause: ErrorDetails | FailureResult, options?: { thrown: boolean }) {
+  if (HTTPError.isError(cause)) {
+    return cause;
+  }
+
+  // Only plain details returned by onError can opt into sending custom data and body fields to
+  // the client: thrown values and Error instances (e.g. an upstream fetch error) keep the defaults.
+  const input = cause as ErrorInput;
+  const details = options?.thrown || cause instanceof Error ? undefined : input;
+  const message = input?.message || VALIDATION_FAILED;
+
+  return new HTTPError({
+    cause,
+    status: input?.status || details?.statusCode || 400,
+    statusText: input?.statusText || details?.statusMessage || VALIDATION_FAILED,
+    message,
+    data:
+      details?.data === undefined
+        ? {
+            issues: (cause as FailureResult)?.issues,
+            message: cause instanceof Error ? VALIDATION_FAILED : message,
+          }
+        : details.data,
+    body: details?.body,
+  });
 }

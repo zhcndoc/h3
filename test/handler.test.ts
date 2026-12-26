@@ -5,10 +5,10 @@ import {
   dynamicEventHandler,
   defineLazyEventHandler,
   defineValidatedHandler,
+  H3Event,
 } from "../src/index.ts";
 import type { ValidateIssues } from "../src/utils/internal/validate.ts";
 
-import type { H3Event } from "../src/event.ts";
 import { z } from "zod/v4";
 
 describe("handler.ts", () => {
@@ -122,9 +122,189 @@ describe("handler.ts", () => {
       await expect(promise).rejects.toThrowError("Invalid lazy handler");
       await expect(promise).rejects.toMatchObject({ cause: { resolved: mod } });
     });
+
+    it("should share a pending load between concurrent calls", async () => {
+      const lazyHandler = vi.fn(async (_: H3Event) => "lazy");
+      const load = vi.fn(async () => lazyHandler);
+      const lazyEventHandler = defineLazyEventHandler(load);
+
+      const results = await Promise.all([
+        lazyEventHandler({} as H3Event),
+        lazyEventHandler({} as H3Event),
+        lazyEventHandler({} as H3Event),
+      ]);
+
+      expect(results).toEqual(["lazy", "lazy", "lazy"]);
+      expect(load).toHaveBeenCalledTimes(1);
+      expect(lazyHandler).toHaveBeenCalledTimes(3);
+    });
+
+    it("should load again in calls that joined a failed shared load", async () => {
+      // e.g. on Cloudflare Workers, a load started by a request that was cancelled
+      // rejects in every other request awaiting it
+      const lazyHandler = vi.fn(async (_: H3Event) => "lazy");
+      const load = vi
+        .fn<() => Promise<typeof lazyHandler>>()
+        .mockRejectedValueOnce(new Error("load failed"))
+        .mockResolvedValue(lazyHandler);
+      const lazyEventHandler = defineLazyEventHandler(load);
+
+      const first = lazyEventHandler({} as H3Event);
+      const second = lazyEventHandler({} as H3Event);
+      const third = lazyEventHandler({} as H3Event);
+
+      await expect(first).rejects.toThrowError("load failed");
+      expect(await second).toBe("lazy");
+      expect(await third).toBe("lazy");
+      // the joiners share a single retry
+      expect(load).toHaveBeenCalledTimes(2);
+    });
+
+    it("should retry a failed shared load only once per call", async () => {
+      const load = vi
+        .fn<() => Promise<never>>()
+        .mockRejectedValueOnce(new Error("first load failed"))
+        .mockRejectedValue(new Error("retry failed"));
+      const lazyEventHandler = defineLazyEventHandler(load);
+
+      const first = lazyEventHandler({} as H3Event);
+      const second = lazyEventHandler({} as H3Event);
+
+      await expect(first).rejects.toThrowError("first load failed");
+      await expect(second).rejects.toThrowError("retry failed");
+      expect(load).toHaveBeenCalledTimes(2);
+    });
+
+    it("should load again after a failed load", async () => {
+      const lazyHandler = vi.fn(async (_: H3Event) => "lazy");
+      const load = vi
+        .fn<() => Promise<typeof lazyHandler>>()
+        .mockRejectedValueOnce(new Error("load failed"))
+        .mockResolvedValue(lazyHandler);
+      const lazyEventHandler = defineLazyEventHandler(load);
+
+      await expect(lazyEventHandler({} as H3Event)).rejects.toThrowError("load failed");
+      expect(await lazyEventHandler({} as H3Event)).toBe("lazy");
+    });
+
+    it("should not call the loader again once it resolved", async () => {
+      const lazyHandler = vi.fn(async (_: H3Event) => "lazy");
+      const load = vi.fn(() => Promise.resolve(lazyHandler));
+      const lazyEventHandler = defineLazyEventHandler(load);
+
+      await lazyEventHandler({} as H3Event);
+      await lazyEventHandler({} as H3Event);
+
+      expect(load).toHaveBeenCalledTimes(1);
+      expect(lazyHandler).toHaveBeenCalledTimes(2);
+    });
+
+    it("should call the resolved handler directly", async () => {
+      const lazyHandler = vi.fn((_: H3Event) => "lazy");
+      const load = vi.fn(async () => lazyHandler);
+      const lazyEventHandler = defineLazyEventHandler(load);
+
+      expect(await lazyEventHandler({} as H3Event)).toBe("lazy");
+      // no promise hop once loaded: a sync handler's value is returned as is
+      expect(lazyEventHandler({} as H3Event)).toBe("lazy");
+      expect(load).toHaveBeenCalledTimes(1);
+    });
   });
 
   describe("defineValidatedHandler", () => {
+    it("runs synchronous validation inline but still returns a promise", async () => {
+      const handle = vi.fn(() => "ok");
+      const handler = defineValidatedHandler({
+        validate: { headers: z.object({}), query: z.object({}) },
+        handler: handle,
+      });
+
+      const result = handler(new H3Event(toRequest("/")));
+      expect(handle).toHaveBeenCalledOnce();
+      expect(result).toBeInstanceOf(Promise);
+      await expect(result).resolves.toBe("ok");
+      const plain = defineValidatedHandler({ handler: () => "ok" });
+      expect(plain(new H3Event(toRequest("/")))).toBe("ok");
+    });
+
+    it("keeps synchronous results with a non-callable then inline", async () => {
+      const handle = vi.fn(() => "ok");
+      const handler = defineValidatedHandler({
+        validate: {
+          query: {
+            "~standard": {
+              version: 1,
+              vendor: "test",
+              // oxlint-disable-next-line unicorn/no-thenable -- exercise a non-callable property
+              validate: () => ({ value: {}, then: undefined }),
+            },
+          },
+        },
+        handler: handle,
+      });
+
+      const result = handler(new H3Event(toRequest("/")));
+      expect(handle).toHaveBeenCalledOnce();
+      await expect(result).resolves.toBe("ok");
+    });
+
+    it("waits for thenable validation results before calling the handler", async () => {
+      const handle = vi.fn(() => "ok");
+      const result = {
+        // oxlint-disable-next-line unicorn/no-thenable -- test thenable assimilation
+        then(resolve: (result: { value: {} }) => void) {
+          resolve({ value: {} });
+        },
+      };
+      const handler = defineValidatedHandler({
+        validate: {
+          query: {
+            "~standard": {
+              version: 1,
+              vendor: "test",
+              validate: () => result as Promise<{ value: {} }>,
+            },
+          },
+        },
+        handler: handle,
+      });
+
+      const pending = handler(new H3Event(toRequest("/")));
+      expect(handle).not.toHaveBeenCalled();
+      await expect(pending).resolves.toBe("ok");
+      expect(handle).toHaveBeenCalledOnce();
+    });
+
+    it("applies promised schema output before calling the handler", async () => {
+      const handler = defineValidatedHandler({
+        validate: {
+          query: {
+            "~standard": {
+              version: 1,
+              vendor: "test",
+              validate: () => ({ value: Promise.resolve({ id: "updated" }) }),
+            },
+          },
+        },
+        handler: (event) => event.url.searchParams.get("id"),
+      });
+
+      await expect(handler(new H3Event(toRequest("/?id=raw")))).resolves.toBe("updated");
+    });
+
+    it("reports synchronous issues inline and rejects direct calls", async () => {
+      const onError = vi.fn(() => ({ status: 422 }));
+      const handler = defineValidatedHandler({
+        validate: { query: z.object({ id: z.string() }), onError },
+        handler: () => "ok",
+      });
+
+      const pending = handler(new H3Event(toRequest("/")));
+      const callsBeforeAwait = onError.mock.calls.length;
+      await expect(pending).rejects.toMatchObject({ status: 422 });
+      expect(callsBeforeAwait).toBe(1);
+    });
+
     it("preserves repeated query values for validation", async () => {
       let validatorInput: unknown;
       const handler = defineValidatedHandler({
@@ -183,6 +363,7 @@ describe("handler.ts", () => {
             status: 500,
             statusText: `Custom Zod ${_source} validation error`,
             message: summarize(issues),
+            data: { source: _source, fields: issues.map((issue) => issue.path?.join(".")) },
           };
         },
       },
@@ -296,6 +477,7 @@ describe("handler.ts", () => {
           status: 500,
           statusText: "Custom Zod body validation error",
           message: "- Invalid input: expected string, received number",
+          data: { source: "body", fields: ["name"] },
         });
         expect(res.status).toBe(500);
       });
@@ -311,6 +493,7 @@ describe("handler.ts", () => {
           status: 500,
           statusText: "Custom Zod headers validation error",
           message: "- Missing required header",
+          data: { source: "headers", fields: ["x-token"] },
         });
         expect(res.status).toBe(500);
       });
@@ -327,9 +510,34 @@ describe("handler.ts", () => {
           status: 500,
           statusText: "Custom Zod query validation error",
           message: "- Too small: expected string to have >=3 characters",
+          data: { source: "query", fields: ["id"] },
         });
         expect(res.status).toBe(500);
       });
+    });
+
+    it("keeps the request source when the schema reports its own source", async () => {
+      const schema = {
+        "~standard": {
+          version: 1 as const,
+          vendor: "test",
+          validate: () => ({
+            issues: [{ message: "Invalid" }],
+            _source: "schema",
+          }),
+        },
+      };
+      const handler = defineValidatedHandler({
+        validate: {
+          query: schema,
+          onError: ({ _source }) => ({ message: `${_source}` }),
+        },
+        handler: () => "ok",
+      });
+
+      const res = await handler.fetch("/");
+
+      expect(await res.json()).toMatchObject({ message: "query" });
     });
 
     describe("async validation", () => {
@@ -402,6 +610,47 @@ describe("handler.ts", () => {
         expect(await res.json()).toMatchObject({
           data: { issues: [{ path: ["name"], message: "Name is banned" }] },
         });
+      });
+    });
+
+    // Regression: async header validation must short-circuit query validation.
+    // A racing `Promise.all` would run the query schema even when headers
+    // already failed, and let its error win nondeterministically.
+    describe("async validation ordering", () => {
+      const querySpy = vi.fn(async (id: string) => id.length >= 3);
+      const orderingHandler = defineValidatedHandler({
+        validate: {
+          body: z.object({ name: z.string() }),
+          headers: z.object({
+            "x-token": z.string().refine(async (token) => token.length >= 3, "Token too short"),
+          }),
+          query: z.object({
+            id: z.string().refine(querySpy, "Id too short"),
+          }),
+        },
+        handler: async () => "ok",
+      });
+
+      it("runs query validation once headers pass", async () => {
+        querySpy.mockClear();
+        const res = await orderingHandler.fetch(
+          toRequest("/?id=123", { headers: { "x-token": "abc" } }),
+        );
+        expect(res.status).toBe(200);
+        expect(querySpy).toHaveBeenCalled();
+      });
+
+      it("skips query validation and reports the headers error when headers fail", async () => {
+        querySpy.mockClear();
+        const res = await orderingHandler.fetch(
+          // query would also be invalid, yet the headers error must surface
+          toRequest("/?id=1", { headers: { "x-token": "ab" } }),
+        );
+        expect(res.status).toBe(400);
+        expect(await res.json()).toMatchObject({
+          data: { issues: [{ path: ["x-token"], message: "Token too short" }] },
+        });
+        expect(querySpy).not.toHaveBeenCalled();
       });
     });
   });

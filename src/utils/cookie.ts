@@ -21,7 +21,10 @@ const CHUNKS_MAX_LENGTH = 4000;
  * ```
  */
 export function parseCookies(event: HTTPEvent): Record<string, string | undefined> {
-  return parseCookie(event.req.headers.get("cookie") || "");
+  return Object.assign(
+    Object.create(null) as Record<string, string | undefined>,
+    _parseCookies(event),
+  );
 }
 
 /**
@@ -35,18 +38,18 @@ export function parseCookies(event: HTTPEvent): Record<string, string | undefine
  *   }));
  * });
  */
-export function getValidatedCookies<Event extends HTTPEvent, S extends StandardSchemaV1<any, any>>(
-  event: Event,
+export function getValidatedCookies<TEvent extends HTTPEvent, S extends StandardSchemaV1<any, any>>(
+  event: TEvent,
   validate: S,
   options?: { onError?: (result: FailureResult) => ErrorDetails },
 ): Promise<InferOutput<S>>;
-export function getValidatedCookies<Event extends HTTPEvent, OutputT>(
-  event: Event,
+export function getValidatedCookies<TEvent extends HTTPEvent, TOutput>(
+  event: TEvent,
   validate: (
     data: Record<string, string | undefined>,
-  ) => ValidateResult<OutputT> | Promise<ValidateResult<OutputT>>,
-  options?: { onError?: () => ErrorDetails },
-): Promise<OutputT>;
+  ) => ValidateResult<TOutput> | Promise<ValidateResult<TOutput>>,
+  options?: { onError?: (result: FailureResult) => ErrorDetails },
+): Promise<TOutput>;
 export function getValidatedCookies(
   event: HTTPEvent,
   validate: any,
@@ -66,7 +69,7 @@ export function getValidatedCookies(
  * ```
  */
 export function getCookie(event: HTTPEvent, name: string): string | undefined {
-  return parseCookies(event)[name];
+  return _parseCookies(event)[name];
 }
 
 /**
@@ -152,7 +155,7 @@ export function deleteCookie(
  * ```
  */
 export function getChunkedCookie(event: HTTPEvent, name: string): string | undefined {
-  const cookies = parseCookies(event);
+  const cookies = _parseCookies(event);
   const mainCookie = cookies[name];
   if (!mainCookie || !mainCookie.startsWith(CHUNKED_COOKIE)) {
     return mainCookie;
@@ -213,15 +216,12 @@ export function setChunkedCookie(
   }
 
   // delete any prior left over chunks if the cookie is updated
-  const previousCookie = getCookie(event, name);
-  if (previousCookie?.startsWith(CHUNKED_COOKIE)) {
-    const previousChunkCount = getChunkedCookieCount(previousCookie);
-    // Number of chunk cookies (`name.N`) written for the new value. Values that
-    // fit in a single cookie are stored unchunked, so no chunks are written.
-    const newChunkCount = chunkCount <= 1 ? 0 : chunkCount;
-    for (let i = newChunkCount + 1; i <= previousChunkCount; i++) {
-      deleteCookie(event, chunkCookieName(name, i), options);
-    }
+  const previousChunkCount = getPreviousChunkCount(event, name);
+  // Number of chunk cookies (`name.N`) written for the new value. Values that
+  // fit in a single cookie are stored unchunked, so no chunks are written.
+  const newChunkCount = chunkCount <= 1 ? 0 : chunkCount;
+  for (let i = newChunkCount + 1; i <= previousChunkCount; i++) {
+    deleteCookie(event, chunkCookieName(name, i), options);
   }
 
   if (chunkCount <= 1) {
@@ -253,14 +253,11 @@ export function deleteChunkedCookie(
   name: string,
   serializeOptions?: CookieSerializeOptions,
 ): void {
-  const mainCookie = getCookie(event, name);
+  const chunksCount = getPreviousChunkCount(event, name);
   deleteCookie(event, name, serializeOptions);
 
-  const chunksCount = getChunkedCookieCount(mainCookie);
-  if (chunksCount >= 0) {
-    for (let i = 0; i < chunksCount; i++) {
-      deleteCookie(event, chunkCookieName(name, i + 1), serializeOptions);
-    }
+  for (let i = 1; i <= chunksCount; i++) {
+    deleteCookie(event, chunkCookieName(name, i), serializeOptions);
   }
 }
 
@@ -291,6 +288,25 @@ function getChunkedCookieCount(cookie: string | undefined): number {
   const count = Number.parseInt(cookie.slice(CHUNKED_COOKIE.length));
   if (Number.isNaN(count) || count < 0 || count > MAX_CHUNKED_COOKIE_COUNT) {
     return Number.NaN;
+  }
+  return count;
+}
+
+/**
+ * Number of `name.N` chunks that may exist for `name`: those the client sent
+ * and those already staged on the response earlier in the same request.
+ */
+function getPreviousChunkCount(event: H3Event, name: string): number {
+  let count = getChunkedCookieCount(getCookie(event, name)) || 0;
+  const prefix = `${name}.`;
+  for (const cookie of event.res.headers.getSetCookie()) {
+    if (cookie.startsWith(prefix)) {
+      const index = cookie.slice(prefix.length, cookie.indexOf("="));
+      const chunk = /^\d+$/.test(index) ? Number(index) : 0;
+      if (chunk > count && chunk <= MAX_CHUNKED_COOKIE_COUNT) {
+        count = chunk;
+      }
+    }
   }
   return count;
 }
@@ -350,4 +366,27 @@ function splitCookieValue(
 
 function chunkCookieName(name: string, chunkNumber: number): string {
   return `${name}.${chunkNumber}`;
+}
+
+const kParsedCookies = /* @__PURE__ */ Symbol("h3.parsedCookies");
+
+type CookieCache = [raw: string, cookies: Record<string, string | undefined>];
+
+// Parsed cookies are cached on the event and reused while the raw header is unchanged.
+// The cached object must not be exposed to callers (see `parseCookies`).
+function _parseCookies(
+  event: HTTPEvent & { [kParsedCookies]?: CookieCache },
+): Record<string, string | undefined> {
+  const raw = event.req.headers.get("cookie") || "";
+  const cached = event[kParsedCookies];
+  if (cached?.[0] === raw) {
+    return cached[1];
+  }
+  const cookies = parseCookie(raw);
+  try {
+    event[kParsedCookies] = [raw, cookies];
+  } catch {
+    // Non-writable event (frozen object, read-only proxy): skip caching
+  }
+  return cookies;
 }

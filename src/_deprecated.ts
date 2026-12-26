@@ -71,11 +71,13 @@ export function getMethod(event: H3Event, defaultMethod = "GET"): string {
 /** @deprecated Please use `event.req.text()` or `event.req.arrayBuffer()` */
 export function readRawBody<E extends "utf8" | false = "utf8">(
   event: H3Event,
-  encoding = "utf8" as E,
-): E extends false ? Promise<Uint8Array | undefined> : Promise<string | undefined> {
-  return encoding
-    ? (event.req.text() as any)
-    : (event.req.arrayBuffer().then((r) => new Uint8Array(r)) as any);
+  encoding?: E,
+): E extends false ? Promise<Uint8Array | undefined> : Promise<string | undefined>;
+export function readRawBody(
+  event: H3Event,
+  encoding: "utf8" | false = "utf8",
+): Promise<string | Uint8Array | undefined> {
+  return encoding ? event.req.text() : event.req.arrayBuffer().then((r) => new Uint8Array(r));
 }
 
 /** @deprecated Please use `event.req.formData()` */
@@ -102,9 +104,9 @@ export async function readMultipartFormData(event: H3Event): Promise<
       return typeof value === "object"
         ? {
             name: key,
-            type: (value as Blob).type,
-            filename: (value as File).name,
-            data: await (value as Blob).bytes(),
+            type: value.type,
+            filename: value.name,
+            data: await value.bytes(),
           }
         : { name: key, data: new TextEncoder().encode(value) };
     }),
@@ -153,11 +155,11 @@ export function createEventStream(event: H3Event, opts?: EventStreamOptions): Ev
 }
 
 /** @deprecated Please use `return iterable(event, value)` */
-export const sendIterable: <Value = unknown, Return = unknown>(
+export const sendIterable: <TValue = unknown, TReturn = unknown>(
   _event: H3Event,
-  val: IterationSource<Value, Return>,
+  val: IterationSource<TValue, TReturn>,
   options?: {
-    serializer: IteratorSerializer<Value | Return>;
+    serializer: IteratorSerializer<TValue | TReturn>;
   },
 ) => Promise<HTTPResponse> = (_event, val, options) => {
   return iterable(val, options);
@@ -172,10 +174,10 @@ export function getResponseStatusText(event: H3Event): string {
 export function appendResponseHeader(event: H3Event, name: string, value: string | string[]): void {
   if (Array.isArray(value)) {
     for (const valueItem of value) {
-      event.res.headers.append(name, valueItem!);
+      event.res.headers.append(name, valueItem);
     }
   } else {
-    event.res.headers.append(name, value!);
+    event.res.headers.append(name, value);
   }
 }
 
@@ -188,10 +190,10 @@ export function setResponseHeader(event: H3Event, name: string, value: string | 
   if (Array.isArray(value)) {
     event.res.headers.delete(name);
     for (const valueItem of value) {
-      event.res.headers.append(name, valueItem!);
+      event.res.headers.append(name, valueItem);
     }
   } else {
-    event.res.headers.set(name, value!);
+    event.res.headers.set(name, value);
   }
 }
 
@@ -202,7 +204,7 @@ export const setHeader: (event: H3Event, name: string, value: string | string[])
 /** @deprecated Please use `event.res.headers.set(name, value)` */
 export function setResponseHeaders(event: H3Event, headers: Record<string, string>): void {
   for (const [name, value] of Object.entries(headers)) {
-    event.res.headers.set(name, value!);
+    event.res.headers.set(name, value);
   }
 }
 
@@ -250,7 +252,7 @@ export function removeResponseHeader(event: H3Event, name: string): void {
 /** @deprecated Please use `event.res.headers.append(name, value)` */
 export function appendResponseHeaders(event: H3Event, headers: Record<string, string>): void {
   for (const [name, value] of Object.entries(headers)) {
-    appendResponseHeader(event, name, value!);
+    appendResponseHeader(event, name, value);
   }
 }
 
@@ -284,23 +286,25 @@ export const defineNodeListener: typeof defineNodeHandler = defineNodeHandler;
 export const fromNodeMiddleware: (handler: NodeHandler | NodeMiddleware) => EventHandler =
   fromNodeHandler;
 
+type SrvxToNodeHandler = (fetch: H3["fetch"]) => NodeHandler;
+
+let _toNodeHandlerWarned = false;
+let _srvxToNodeHandler: SrvxToNodeHandler | undefined;
+
 /**
  * @deprecated please use `toNodeHandler` from `h3/node`.
  */
 export function toNodeHandler(app: H3): NodeHandler {
-  if ((toNodeHandler as any)._isWarned !== true) {
+  if (!_toNodeHandlerWarned) {
     console.warn(
       `[h3] "toNodeHandler" export from h3 is deprecated. Please import "toNodeHandler" from "h3/node".`,
     );
-    (toNodeHandler as any)._isWarned = true;
+    _toNodeHandlerWarned = true;
   }
-  const _toNodeHandler = ((toNodeHandler as any)._toNodeHandler ??= () => {
-    const _require = globalThis.process
-      .getBuiltinModule("node:module")
-      .createRequire(import.meta.url);
-    return _require("srvx/node").toNodeHandler;
-  })();
-  return _toNodeHandler(app.fetch);
+  const srvxToNodeHandler: SrvxToNodeHandler = (_srvxToNodeHandler ??= globalThis.process
+    .getBuiltinModule("node:module")
+    .createRequire(import.meta.url)("srvx/node").toNodeHandler);
+  return srvxToNodeHandler(app.fetch);
 }
 
 /** @deprecated Please use `toNodeHandler` */

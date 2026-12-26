@@ -144,6 +144,17 @@ describeMatrix("utils", (t, { it, describe, expect }) => {
         `<html><head><meta http-equiv="refresh" content="0; url=https://example.com/&quot;&gt;&lt;script&gt;alert(1)&lt;/script&gt;&amp;foo=bar" /></head></html>`,
       );
     });
+
+    it("percent-encodes non-ASCII characters in location", async () => {
+      t.app.use(() => redirect("/日本語?q=café&x=%20"));
+      const result = await t.fetch("/");
+      expect(result.status).toBe(302);
+      const location = "/%E6%97%A5%E6%9C%AC%E8%AA%9E?q=caf%C3%A9&x=%20";
+      expect(result.headers.get("location")).toBe(location);
+      expect(await result.text()).toBe(
+        `<html><head><meta http-equiv="refresh" content="0; url=${location.replaceAll("&", "&amp;")}" /></head></html>`,
+      );
+    });
   });
 
   describe("redirectBack", () => {
@@ -277,6 +288,16 @@ describeMatrix("utils", (t, { it, describe, expect }) => {
       // In test environments, host header is set by the HTTP client
       expect(await res.text()).toBeTruthy();
     });
+
+    // HTTP/2 requests carry the host as the `:authority` pseudo-header, which ends up only in the request url
+    it.skipIf(t.target === "node")(
+      "falls back to the request url without a host header",
+      async () => {
+        t.app.get("/", (event) => getRequestHost(event));
+        const res = await t.fetch("http://example.com:3000/");
+        expect(await res.text()).toBe("example.com:3000");
+      },
+    );
 
     it("uses x-forwarded-host when enabled", async () => {
       t.app.get("/", (event) => getRequestHost(event, { xForwardedHost: true }));
@@ -891,6 +912,129 @@ describeMatrix("utils", (t, { it, describe, expect }) => {
       expect(res.status).toBe(304);
     });
 
+    for (const method of ["GET", "HEAD", "QUERY", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"]) {
+      const cacheable = method === "GET" || method === "HEAD" || method === "QUERY";
+
+      for (const etag of ['"v1"', 'W/"v1"', "*"]) {
+        it(`handles ${method} with the correct status for If-None-Match: ${etag}`, async () => {
+          const handler = vi.fn(() => "ok");
+          t.app.use((event) => {
+            if (handleCacheHeaders(event, { etag: '"v1"' })) return null;
+            return handler();
+          });
+          const res = await t.fetch("/", {
+            method,
+            headers: { "if-none-match": etag },
+          });
+          const matchedStatus = cacheable ? 304 : 412;
+          expect(res.status).toBe(method === "OPTIONS" ? 200 : matchedStatus);
+          expect(await res.text()).toBe(method === "OPTIONS" ? "ok" : "");
+          expect(handler).toHaveBeenCalledTimes(method === "OPTIONS" ? 1 : 0);
+        });
+      }
+
+      it(`continues ${method} when If-None-Match does not match`, async () => {
+        const handler = vi.fn(() => "ok");
+        t.app.use((event) => {
+          if (
+            handleCacheHeaders(event, {
+              etag: '"v2"',
+              modifiedTime: new Date("2021-01-01"),
+            })
+          ) {
+            return null;
+          }
+          return handler();
+        });
+        const res = await t.fetch("/", {
+          method,
+          headers: {
+            "if-none-match": '"v1"',
+            "if-modified-since": "Fri, 01 Jan 2021 00:00:00 GMT",
+          },
+        });
+        expect(res.status).toBe(200);
+        expect(await res.text()).toBe(method === "HEAD" ? "" : "ok");
+        expect(handler).toHaveBeenCalledOnce();
+      });
+
+      it(`only evaluates If-Modified-Since for retrieval methods: ${method}`, async () => {
+        const handler = vi.fn(() => "ok");
+        t.app.use((event) => {
+          if (handleCacheHeaders(event, { modifiedTime: new Date("2021-01-01") })) return null;
+          return handler();
+        });
+        const res = await t.fetch("/", {
+          method,
+          headers: { "if-modified-since": "Fri, 01 Jan 2021 00:00:00 GMT" },
+        });
+        expect(res.status).toBe(cacheable ? 304 : 200);
+        expect(await res.text()).toBe(cacheable ? "" : "ok");
+        expect(handler).toHaveBeenCalledTimes(cacheable ? 0 : 1);
+      });
+    }
+
+    it("uses the If-None-Match override for POST preconditions", async () => {
+      t.app.use((event) => {
+        if (
+          handleCacheHeaders(event, {
+            etag: '"v1"',
+            ifNoneMatch: '"v1"',
+          })
+        ) {
+          return null;
+        }
+        return "ok";
+      });
+      const res = await t.fetch("/", {
+        method: "POST",
+        headers: { "if-none-match": '"v2"' },
+      });
+      expect(res.status).toBe(412);
+      expect(await res.text()).toBe("");
+    });
+
+    it("ignores the If-Modified-Since override for POST", async () => {
+      t.app.use((event) => {
+        if (
+          handleCacheHeaders(event, {
+            modifiedTime: new Date("2021-01-01"),
+            ifModifiedSince: "Fri, 01 Jan 2021 00:00:00 GMT",
+          })
+        ) {
+          return null;
+        }
+        return "ok";
+      });
+      const res = await t.fetch("/", { method: "POST" });
+      expect(res.status).toBe(200);
+      expect(await res.text()).toBe("ok");
+    });
+
+    it("omits cache directives from a 412 but keeps validators", async () => {
+      t.app.use((event) => {
+        event.res.headers.set("cache-control", "no-store");
+        if (
+          handleCacheHeaders(event, {
+            etag: '"v1"',
+            maxAge: 3600,
+            modifiedTime: new Date("2021-01-01"),
+          })
+        ) {
+          return null;
+        }
+        return "ok";
+      });
+      const res = await t.fetch("/", {
+        method: "PUT",
+        headers: { "if-none-match": "*" },
+      });
+      expect(res.status).toBe(412);
+      expect(res.headers.get("cache-control")).toBe("no-store");
+      expect(res.headers.get("etag")).toBe('"v1"');
+      expect(res.headers.get("last-modified")).toBe("Fri, 01 Jan 2021 00:00:00 GMT");
+    });
+
     it("can handle cache headers with if-modified-since", async () => {
       t.app.use((event) => {
         handleCacheHeaders(event, {
@@ -905,6 +1049,42 @@ describeMatrix("utils", (t, { it, describe, expect }) => {
         },
       });
       expect(res.status).toBe(304);
+    });
+
+    it("ignores an if-modified-since that is not a valid HTTP-date (RFC 9110 §13.1.3)", async () => {
+      t.app.use((event) => {
+        if (handleCacheHeaders(event, { modifiedTime: new Date("2021-01-01") })) {
+          return null;
+        }
+        return "ok";
+      });
+      const fetchWith = (value: string) =>
+        t.fetch("/", { headers: { "if-modified-since": value } });
+
+      // `Date.parse` accepts these, but they are not HTTP-dates.
+      for (const value of [
+        "2099-01-01",
+        "2099-01-01T00:00:00.000Z",
+        "2099",
+        "January 1, 2099",
+        "Thu, 01 Jan 2099 00:00:00 +0100",
+        // Not a calendar date: `Date.parse` rolls it over to March.
+        "Tue, 31 Feb 2099 00:00:00 GMT",
+      ]) {
+        const res = await fetchWith(value);
+        expect(res.status, value).toBe(200);
+        expect(await res.text(), value).toBe("ok");
+      }
+
+      // Every HTTP-date format is still honored (RFC 9110 §5.6.7).
+      for (const value of [
+        "Thu, 01 Jan 2099 00:00:00 GMT",
+        "Thursday, 01-Jan-37 00:00:00 GMT",
+        "Thu Jan  1 00:00:00 2099",
+      ]) {
+        expect((await fetchWith(value)).status, value).toBe(304);
+      }
+      expect((await fetchWith("Wed, 01 Jan 2020 00:00:00 GMT")).status).toBe(200);
     });
 
     it("returns 304 when if-none-match is a comma-separated list containing the etag", async () => {
@@ -1050,6 +1230,47 @@ describeMatrix("utils", (t, { it, describe, expect }) => {
       const res = await t.fetch("/");
       expect(res.headers.get("cache-control")).toBe("max-age=30, private, max-age=60");
     });
+
+    const directiveCases = [
+      {
+        name: "ignores `private` inside a quoted argument",
+        cacheControls: ['x="a, private, b"'],
+        expected: 'public, x="a, private, b", max-age=60, s-maxage=60',
+      },
+      {
+        name: "ignores `public` inside a quoted argument",
+        cacheControls: ['x="a, public, b"'],
+        expected: 'public, x="a, public, b", max-age=60, s-maxage=60',
+      },
+      {
+        name: "reads an escaped quote as part of the quoted argument",
+        cacheControls: ['x="a\\", private, b"'],
+        expected: 'public, x="a\\", private, b", max-age=60, s-maxage=60',
+      },
+      {
+        name: "reads an unclosed quote up to the end of the value",
+        cacheControls: ['x="a, private'],
+        expected: 'public, x="a, private, max-age=60, s-maxage=60',
+      },
+      {
+        name: "detects `private` with a quoted argument",
+        cacheControls: ['private="set-cookie"'],
+        expected: 'private="set-cookie", max-age=60',
+      },
+    ];
+
+    for (const { name, cacheControls, expected } of directiveCases) {
+      it(name, async () => {
+        t.app.use((event) => {
+          handleCacheHeaders(event, { maxAge: 60, cacheControls });
+          return "ok";
+        });
+
+        const res = await t.fetch("/");
+
+        expect(res.headers.get("cache-control")).toBe(expected);
+      });
+    }
 
     it("matches a quoted etag whose value contains a comma (#1454)", async () => {
       t.app.use((event) => {

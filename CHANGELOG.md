@@ -2,6 +2,211 @@
 
 All notable changes to this project will be documented in this file. See [standard-version](https://github.com/conventional-changelog/standard-version) for commit guidelines.
 
+## v2.1.2
+
+[compare changes](https://github.com/h3js/h3/compare/v2.1.1...v2.1.2)
+
+### 🔥 Performance
+
+- **cookie:** Cache parsed cookies per event ([#1727](https://github.com/h3js/h3/pull/1727))
+- **validate:** Avoid unnecessary awaits for synchronous validation ([#1732](https://github.com/h3js/h3/pull/1732))
+
+### 🩹 Fixes
+
+- **cache:** Ignore `If-Modified-Since` that is not a valid HTTP-date ([#1726](https://github.com/h3js/h3/pull/1726))
+- Share one staged-header merge ([#1725](https://github.com/h3js/h3/pull/1725))
+- **sse:** Handle thenables returned by onClosed ([#1739](https://github.com/h3js/h3/pull/1739))
+- **response:** Close iterators when serialization fails ([#1738](https://github.com/h3js/h3/pull/1738))
+- **validate:** Preserve null returned by a custom validator ([#1740](https://github.com/h3js/h3/pull/1740))
+- **validate:** Preserve custom validation error details and log unhandled errors once ([#1731](https://github.com/h3js/h3/pull/1731))
+
+### 📖 Documentation
+
+- **request:** Clarify query validation behavior ([#1626](https://github.com/h3js/h3/pull/1626))
+- **rules:** Proxy upstream responsibilities and handler-level auth ([#1734](https://github.com/h3js/h3/pull/1734))
+- Minor updates ([#1737](https://github.com/h3js/h3/pull/1737))
+- **migration:** Fix v2 routing and lazy handler migration examples ([#1729](https://github.com/h3js/h3/pull/1729))
+
+### 🏡 Chore
+
+- Update deps ([d830643](https://github.com/h3js/h3/commit/d830643))
+
+### ✅ Tests
+
+- **cache:** Cover `Server-Timing` on cache hits and misses ([#1621](https://github.com/h3js/h3/pull/1621))
+
+### ❤️ Contributors
+
+- Pooya Parsa ([@pi0](https://github.com/pi0))
+- Rihan Arfan ([@RihanArfan](https://github.com/RihanArfan))
+- Sandro Circi ([@sandros94](https://github.com/sandros94))
+- Akinfenwa Obaseyi ([@obaseyi2](https://github.com/obaseyi2))
+- Hossein Rahimi ([@HoosseinRahimi](https://github.com/HoosseinRahimi))
+- Pi0x <x@pi0.io>
+- Sajid Mahamud ([@sajidmahamud835](https://github.com/sajidmahamud835))
+- Jaime Cabrera ([@jaimecab](https://github.com/jaimecab))
+- Santosh Revant Tanugula ([@santoshtanugula](https://github.com/santoshtanugula))
+
+## v2.1.1
+
+[compare changes](https://github.com/h3js/h3/compare/v2.1.0...v2.1.1)
+
+### 🔥 Performance
+
+- **response:** Merge prepared headers without materializing `FastResponse` ([#1722](https://github.com/h3js/h3/pull/1722))
+
+### 🌊 Types
+
+- Drop remaining `as any` casts ([#1720](https://github.com/h3js/h3/pull/1720))
+- Drop redundant type assertions and annotations ([#1721](https://github.com/h3js/h3/pull/1721))
+
+### ❤️ Contributors
+
+- Damian Głowala ([@DamianGlowala](https://github.com/DamianGlowala))
+- Pi0x <x@pi0.io>
+
+## v2.1.0
+
+[compare changes](https://github.com/h3js/h3/compare/v2.0.8...v2.1.0)
+
+### 🚀 Enhancements
+
+- **rules:** Export `alternatePathReadings` ([#1655](https://github.com/h3js/h3/pull/1655))
+
+### 🔥 Performance
+
+- Mark lazy event handler factory as side-effect-free ([#1616](https://github.com/h3js/h3/pull/1616))
+- **response:** Render 404 without constructing HTTPError ([#1695](https://github.com/h3js/h3/pull/1695))
+- **middleware:** Copy matched params without spreading undefined ([#1675](https://github.com/h3js/h3/pull/1675))
+- **response:** Call sync `onResponse` inline and only chain when it returns a promise ([#1717](https://github.com/h3js/h3/pull/1717))
+
+### 🩹 Fixes
+
+- **query:** Reject malformed Content-Type tokens ([#1634](https://github.com/h3js/h3/pull/1634))
+- **proxy:** Preserve content-length for unencoded responses ([#1643](https://github.com/h3js/h3/pull/1643))
+- **response:** Skip prepared headers merge for 101 upgrade responses ([#1629](https://github.com/h3js/h3/pull/1629))
+- **cache:** Honor request methods when evaluating cache headers ([#1624](https://github.com/h3js/h3/pull/1624))
+- **response:** Keep `iterable` streaming past skipped values ([#1615](https://github.com/h3js/h3/pull/1615))
+- **response:** Absorb rejected `iterator.return()` when `iterable` is cancelled ([3a7ed0e](https://github.com/h3js/h3/commit/3a7ed0e))
+- **static:** Join `indexNames` on a single `/` while keeping extension fallbacks ([#1585](https://github.com/h3js/h3/pull/1585))
+- **request:** Keep the overridden url on `clone()` of `requestWithURL` ([#1667](https://github.com/h3js/h3/pull/1667))
+- **cache:** Type the `withCacheIsolation` result as a promise ([#1671](https://github.com/h3js/h3/pull/1671))
+- **static:** Evaluate `If-Match` and `If-Unmodified-Since` ([#1703](https://github.com/h3js/h3/pull/1703))
+- **fromNodeHandler:** Remove middleware response listeners on `next()` ([#1677](https://github.com/h3js/h3/pull/1677))
+- **response:** Percent-encode non-ASCII characters in `redirect` location ([#1681](https://github.com/h3js/h3/pull/1681))
+- **error:** Drop `override` from `HTTPError.isError` declaration ([#1711](https://github.com/h3js/h3/pull/1711))
+- **request:** Fall back to the request url host in `getRequestHost` ([#1708](https://github.com/h3js/h3/pull/1708))
+- **body:** Reject multipart/form-data with 415 and match exact media types ([#1709](https://github.com/h3js/h3/pull/1709))
+- **handler:** Don't share a pending lazy handler load between requests ([#1705](https://github.com/h3js/h3/pull/1705))
+- Keep `Server-Timing` entries on error responses and when merging headers ([#1622](https://github.com/h3js/h3/pull/1622))
+- **response:** Merge Vary headers instead of overwriting ([#1685](https://github.com/h3js/h3/pull/1685))
+- **middleware:** Catch unmatched route 404 in `onError` middleware ([#1713](https://github.com/h3js/h3/pull/1713))
+- **request:** Preserve non-configurable read-only properties in requestWithURL ([#1687](https://github.com/h3js/h3/pull/1687))
+- **cookie:** Remove chunks staged earlier in the same request ([#1665](https://github.com/h3js/h3/pull/1665))
+- **session:** Vary cookie-backed session responses by cookie ([#1680](https://github.com/h3js/h3/pull/1680))
+
+### 💅 Refactors
+
+- Make generic params naming consistent ([#1635](https://github.com/h3js/h3/pull/1635))
+
+### 📖 Documentation
+
+- Add h3-prometheus to community section ([#1575](https://github.com/h3js/h3/pull/1575))
+- Explain the H3 and Nitro ecosystem ([#1683](https://github.com/h3js/h3/pull/1683))
+- Add medicus to community section ([#1654](https://github.com/h3js/h3/pull/1654))
+- **session:** Correct default seal `iterations` in JSDoc ([#1651](https://github.com/h3js/h3/pull/1651))
+- **static:** Mount serveStatic example at the root ([#1579](https://github.com/h3js/h3/pull/1579))
+- **rules:** Document `headersOnly` cache rules and their credential caveat ([#1716](https://github.com/h3js/h3/pull/1716))
+
+### 📦 Build
+
+- Don't require optional `crossws` peer to typecheck declarations ([#1712](https://github.com/h3js/h3/pull/1712))
+
+### 🌊 Types
+
+- **handler:** Drop `as any` casts in `defineValidatedHandler` ([#1636](https://github.com/h3js/h3/pull/1636))
+
+### 🏡 Chore
+
+- Update dependencies ([b6e6e08](https://github.com/h3js/h3/commit/b6e6e08))
+- Tiny typo ([#1674](https://github.com/h3js/h3/pull/1674))
+- Update deps ([e5fe432](https://github.com/h3js/h3/commit/e5fe432))
+
+### ✅ Tests
+
+- Bump `defineHandler` bundle size budget to 7.05kb ([3bdc5d6](https://github.com/h3js/h3/commit/3bdc5d6))
+
+### ❤️ Contributors
+
+- Pooya Parsa ([@pi0](https://github.com/pi0))
+- Damian Głowala ([@DamianGlowala](https://github.com/DamianGlowala))
+- Pi0x <x@pi0.io>
+- Gal Be <galevgi@gmail.com>
+- Aariv Patel ([@draarivpatel-ui](https://github.com/draarivpatel-ui))
+- Mansur Akhmadi <mansurakhmadi@gmail.com>
+- Trần Hoàng Tú ([@tranhoangtu-it](https://github.com/tranhoangtu-it))
+- Daniel Roe ([@danielroe](https://github.com/danielroe))
+- Harshit Prakash ([@harshit-d3v](https://github.com/harshit-d3v))
+- Ragib MRB <ragib.mrb@gmail.com>
+- Arthur Fiorette ([@arthurfiorette](https://github.com/arthurfiorette))
+- Abeer0 ([@iiio2](https://github.com/iiio2))
+- Rishabh Bothra ([@07rjain](https://github.com/07rjain))
+- Tanzim Hossain ([@0xTanzim](https://github.com/0xTanzim))
+- Dao Quang Truong <truongdq.dev@gmail.com>
+- Rihan Arfan ([@RihanArfan](https://github.com/RihanArfan))
+- Krrish Kumar ([@Krrishkumar125](https://github.com/Krrishkumar125))
+- Jonas Thelemann <e-mail@jonas-thelemann.de>
+- Alexandre Kohler ([@kwy404](https://github.com/kwy404))
+- 0x1p0 ([@0x1p0](https://github.com/0x1p0))
+- Cihat Dikyer ([@balekki](https://github.com/balekki))
+- MateusSilva ([@mateuscmtropical](https://github.com/mateuscmtropical))
+- Talha Shafeeq ([@TalhaHunter101](https://github.com/TalhaHunter101))
+- Ngo Quoc Viet ([@NgoQuocViet2001](https://github.com/NgoQuocViet2001))
+- Pavel Kuzmin ([@s00d](https://github.com/s00d))
+- Clean99 ([@clean99](https://github.com/clean99))
+- Twot ([@twotnguyen](https://github.com/twotnguyen))
+- Caíque De Castro Soares Da Silva ([@caiquecastro](https://github.com/caiquecastro))
+- Henrico Piubello ([@henricop](https://github.com/henricop))
+- Max <maximogarciamtnez@gmail.com>
+
+## v2.0.8
+
+[compare changes](https://github.com/h3js/h3/compare/v2.0.7...v2.0.8)
+
+### 🩹 Fixes
+
+- **rules:** Let `HTTPError.headers` opt out of `headers` rule on errors ([#1613](https://github.com/h3js/h3/pull/1613))
+
+### ❤️ Contributors
+
+- Pi0x <x@pi0.io>
+
+## v2.0.7
+
+[compare changes](https://github.com/h3js/h3/compare/v2.0.6...v2.0.7)
+
+### 🩹 Fixes
+
+- Keep middleware-staged headers out of handler-level caches ([#1608](https://github.com/h3js/h3/pull/1608))
+
+### ❤️ Contributors
+
+- Pi0x <x@pi0.io>
+
+## v2.0.6
+
+[compare changes](https://github.com/h3js/h3/compare/v2.0.5...v2.0.6)
+
+### 🩹 Fixes
+
+- **rules:** Fill target `**` for named catch-all keys (`/**:name`) ([48d650b](https://github.com/h3js/h3/commit/48d650b))
+- **rules:** Keep middleware-staged headers out of `cache` entries ([#1606](https://github.com/h3js/h3/pull/1606))
+
+### ❤️ Contributors
+
+- Pi0x <x@pi0.io>
+- Pooya Parsa ([@pi0](https://github.com/pi0))
+
 ## v2.0.5
 
 [compare changes](https://github.com/h3js/h3/compare/v2.0.4...v2.0.5)

@@ -1,7 +1,9 @@
 import { defineHandler } from "../handler.ts";
 import { HTTPError } from "../error.ts";
 import { HTTPResponse, toResponse } from "../response.ts";
-import { handleCacheHeaders } from "../utils/cache.ts";
+import { handleCacheHeaders, withCacheIsolation } from "../utils/cache.ts";
+import { isPrivateCacheControl } from "../utils/internal/cache-control.ts";
+import { varyNames } from "../utils/internal/vary.ts";
 import type { H3Event } from "../event.ts";
 import type { EventHandler } from "../types/handler.ts";
 import type { ServerRequest } from "srvx";
@@ -53,18 +55,6 @@ function getSetCookies(headers: Headers): string[] {
   return value === null ? [] : [value];
 }
 
-// Matches the `origin` entry of a comma-separated `Vary` list.
-const RE_VARY_ORIGIN = /(?:^|,)\s*origin\s*(?:,|$)/i;
-
-/** Drop `origin` from a `Vary` list, returning `undefined` for an empty rest. */
-function withoutVaryOrigin(vary: string): string | undefined {
-  const rest = vary
-    .split(",")
-    .map((name) => name.trim())
-    .filter((name) => name && name.toLowerCase() !== "origin");
-  return rest.length > 0 ? rest.join(", ") : undefined;
-}
-
 /**
  * Keep request-specific CORS and `Set-Cookie` headers out of shared entries
  * while preserving them on the cache-miss response.
@@ -75,6 +65,10 @@ function withoutVaryOrigin(vary: string): string | undefined {
  * Left in place it would only make ocache refuse to store the entry at all —
  * an undeclared `Vary` name is not cacheable, and keying by origin instead
  * would give every origin its own copy of the same body.
+ *
+ * With `routeRules()` as global middleware {@link withCacheIsolation} already
+ * keeps the rule's headers out; as route middleware the `cors` rule runs again
+ * inside the cached dispatch and stages them where `toResponse` sees them.
  */
 function moveVolatileHeaders(res: Response, event: H3Event): Response {
   if (event.req.method !== "GET" && event.req.method !== "HEAD") {
@@ -91,8 +85,9 @@ function moveVolatileHeaders(res: Response, event: H3Event): Response {
   // Only the `cors` rule's own `Vary: Origin` is dropped — a handler that
   // declares one keeps it, and ocache then declines to store its response.
   const vary = event.context.routeRules?.cors ? res.headers.get("vary") : null;
-  const dropVaryOrigin = vary !== null && RE_VARY_ORIGIN.test(vary);
-  const varyRest = dropVaryOrigin ? withoutVaryOrigin(vary!) : undefined;
+  const varyAll = varyNames(vary);
+  const varyRest = varyAll.filter((name) => name.toLowerCase() !== "origin");
+  const dropVaryOrigin = varyRest.length < varyAll.length;
   if (moved.length === 0 && cookies.length === 0 && !dropVaryOrigin) {
     return res;
   }
@@ -104,10 +99,10 @@ function moveVolatileHeaders(res: Response, event: H3Event): Response {
       headers.delete("set-cookie");
     }
     if (dropVaryOrigin) {
-      if (varyRest === undefined) {
-        headers.delete("vary");
+      if (varyRest.length > 0) {
+        headers.set("vary", varyRest.join(", "));
       } else {
-        headers.set("vary", varyRest);
+        headers.delete("vary");
       }
     }
   };
@@ -123,11 +118,6 @@ function moveVolatileHeaders(res: Response, event: H3Event): Response {
   }
   for (const cookie of cookies) {
     event.res.headers.append("set-cookie", cookie);
-  }
-  if (dropVaryOrigin) {
-    // `toResponse` above consumed the staged headers, so the miss response only
-    // keeps what is staged again here — the full `Vary` the client should see.
-    event.res.headers.set("vary", vary!);
   }
   return res;
 }
@@ -198,8 +188,6 @@ const savedHeaders = /* @__PURE__ */ new WeakMap<H3Event, HeaderValues>();
 
 const servedCacheControl = /* @__PURE__ */ new WeakMap<H3Event, string>();
 
-const RE_PRIVATE = /(?:^|,)\s*(?:private|no-store)(?:\s*=|\s*,|\s*$)/i;
-
 /** Preserve `private`/`no-store` and explicit opt-out from cache-control synthesis. */
 function withPreservedCacheControl(
   event: H3Event,
@@ -210,7 +198,7 @@ function withPreservedCacheControl(
   sendCacheControl: boolean,
 ): boolean {
   const existing = servedCacheControl.get(event) ?? event.res.headers.get("cache-control");
-  const preserve = !sendCacheControl || (existing !== null && RE_PRIVATE.test(existing));
+  const preserve = !sendCacheControl || (existing !== null && isPrivateCacheControl(existing));
   const matched = handleCacheHeaders(event, conditions);
   if (preserve) {
     if (existing) {
@@ -290,7 +278,7 @@ export function createOcacheRuleHandler(opts?: OcacheRuleHandlerOptions): RuleHa
   // handler keeps all of an app's routes in a single bounded cache instead.
   let memoryStorage: StorageInterface | undefined;
   const id = opts?.id;
-  const storage: StorageOption =
+  const storage =
     opts?.storage ??
     (id === undefined ? () => (memoryStorage ??= createMemoryStorage()) : () => idStorage(id));
   return createCacheRuleHandler({
@@ -306,22 +294,15 @@ export function createOcacheRuleHandler(opts?: OcacheRuleHandlerOptions): RuleHa
         cachedOpts.headersOnly ? handler : withRequestHeaderFilter(handler, strip, restore),
         {
           toResponse: async (value, event) => {
-            const res = moveVolatileHeaders(
-              await toResponse(value, event as H3Event),
-              event as H3Event,
-            );
+            const res = moveVolatileHeaders(await toResponse(value, event), event);
             const cacheControl = res.headers.get("cache-control");
             if (cacheControl) {
-              servedCacheControl.set(event as H3Event, cacheControl);
+              servedCacheControl.set(event, cacheControl);
             }
             return res;
           },
           handleCacheHeaders: (event, conditions) =>
-            withPreservedCacheControl(
-              event as H3Event,
-              conditions,
-              cachedOpts.sendCacheControl !== false,
-            ),
+            withPreservedCacheControl(event, conditions, cachedOpts.sendCacheControl !== false),
           storage,
           ...cachedOpts,
           ...(allowCredentials && {
@@ -329,6 +310,7 @@ export function createOcacheRuleHandler(opts?: OcacheRuleHandlerOptions): RuleHa
           }),
         },
       );
+      const isolatedHandler = withCacheIsolation(ocacheHandler);
       return defineHandler(async (event) => {
         if (restore.length > 0) {
           savedHeaders.set(
@@ -336,7 +318,7 @@ export function createOcacheRuleHandler(opts?: OcacheRuleHandlerOptions): RuleHa
             restore.map((name) => event.req.headers.get(name)),
           );
         }
-        const res = await ocacheHandler(event);
+        const res = await isolatedHandler(event);
         // Rebuild through h3 so final response headers reach 304s (RFC 9110 §15.4.5).
         if (res instanceof Response && res.status === 304) {
           return new HTTPResponse(null, { status: 304, headers: res.headers });

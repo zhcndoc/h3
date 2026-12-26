@@ -35,23 +35,23 @@ import { getValidatedRouterParams } from "h3";
 import * as z from "zod";
 import * as v from "valibot";
 
-// 使用 Zod 示例
+// Example with Zod
 const contentSchema = z.object({
   topic: z.string().min(1),
-  uuid: z.string().uuid(),
+  uuid: z.uuid(),
 });
-// 使用 Valibot 示例
+// Example with Valibot
 const contentSchema = v.object({
   topic: v.pipe(v.string(), v.nonEmpty()),
   uuid: v.pipe(v.string(), v.uuid()),
 });
 
 app.all(
-  // 使用 params 时必须使用路由器
+  // You must use a router to use params
   "/content/:topic/:uuid",
   async (event) => {
     const params = await getValidatedRouterParams(event, contentSchema);
-    return `您正在查找 topic 为 "${params.topic}" 且 uuid 为 "${params.uuid}" 的内容。`;
+    return `You are looking for content with topic "${params.topic}" and uuid "${params.uuid}".`;
   },
 );
 ```
@@ -62,7 +62,7 @@ app.all(
 您正在查找 topic 为 "posts" 且 uuid 为 "123e4567-e89b-12d3-a456-426614174000" 的内容。
 ```
 
-如果您发送了无效请求且验证失败，H3 将抛出 `400 Validation Error` 错误。在错误数据中，您会找到验证错误信息，可以在客户端使用它来向用户展示友好的错误提示。
+如果发送的请求无效，H3 会在验证失败时抛出 `400 Validation failed`。错误数据中包含验证错误，可供客户端向用户显示提示。
 
 ### 验证查询参数
 
@@ -105,7 +105,7 @@ app.use(async (event) => {
 您当前在第 2 页，每页显示 20 条内容。
 ```
 
-如果您发送了无效请求且验证失败，H3 将抛出 `400 Validation Error` 错误。在错误数据中，您会找到验证错误信息，可以在客户端使用它来向用户展示友好的错误提示。
+如果发送的请求无效，H3 会在验证失败时抛出 `400 Validation failed`。错误数据中包含验证错误，可供客户端向用户显示提示。
 
 ### 验证请求体
 
@@ -149,11 +149,53 @@ app.use(async (event) => {
 你好 John！你今年 42 岁。
 ```
 
-如果您发送了无效请求且验证失败，H3 将抛出 `400 Validation Error` 错误。在错误数据中，您会找到验证错误信息，可以在客户端使用它来向用户展示友好的错误提示。
+如果发送的请求无效，H3 会在验证失败时抛出 `400 Validation failed`。错误数据中包含验证错误，可供客户端向用户显示提示。
+
+## 自定义验证错误 {#custom-validation-errors}
+
+将 `onError` 传给验证工具以自定义错误响应。H3 会在调用时传入 schema 报告的 `issues`，或者在验证函数返回 `false` 时传入一个 `Validation failed` 错误项。验证函数抛出异常时，H3 会跳过 `onError`。抛出的 `HTTPError` 保持原样发送，其他异常会转为验证错误并保留消息、`status`、`statusText` 和 `headers`（默认 `400 Validation failed`）。
+
+例如，返回 `422`，并告诉客户端哪些字段未通过验证：
+
+```ts
+import { readValidatedBody } from "h3";
+import * as v from "valibot";
+
+const userSchema = v.object({
+  name: v.pipe(v.string(), v.minLength(3), v.maxLength(20)),
+  age: v.pipe(v.number(), v.integer(), v.minValue(0)),
+});
+
+app.post("/users", async (event) => {
+  const body = await readValidatedBody(event, userSchema, {
+    onError: ({ issues }) => ({
+      status: 422,
+      message: "Invalid user",
+      data: {
+        fields: issues.map((issue) =>
+          issue.path
+            ?.map((segment) => (typeof segment === "object" ? segment.key : segment))
+            .join("."),
+        ),
+      },
+    }),
+  });
+  return `Hello ${body.name}!`;
+});
+```
+
+如果发送 `{ "name": "Jo", "age": 42 }`，响应就会包含 `data: { fields: ["name"] }`。
+
+可以从 `onError` 返回 `status`、`statusText`、`message`、`headers`、`data` 和 `body`。H3 将 `data` 放入 `data` 键，并将 `body` 的属性加入响应的顶层。省略 `data` 时，H3 用消息和你返回的 `issues` 构建错误数据。也可以返回 `HTTPError` 实例，H3 会原样抛出它。
+
+使用 `defineValidatedHandler` 和 `defineRoute` 时，`validate.onError` 还会接收 `_source`（`"body"`、`"headers"` 或 `"query"`）。独立的验证工具不会附加此属性。
+
+> [!WARNING]
+> 默认情况下，H3 会将 schema 报告的问题发送给客户端，其中可能包含输入值。可用 `onError` 只返回你希望公开的信息。`onError` 返回的 `data` 和 `body` 会原样发送，因此请选择需要公开的字段，避免直接返回 `issues`。
 
 ## 安全解析
 
-默认情况下，如果直接将 schema 作为第二个参数传给任何验证辅助工具（`getValidatedRouterParams`、`getValidatedQuery` 和 `readValidatedBody`），当验证失败时会抛出 `400 Validation Error` 错误。但在某些情况下，您可能想自己处理验证错误。这时，您应该根据所使用的验证库，传入其提供的实际安全验证函数作为第二个参数。
+将 schema 直接传给验证工具时，若 schema 报告问题，H3 默认会抛出 `400 Validation failed`。若要自行处理结果，请传入你的库中可安全返回解析结果的函数。
 
 回到第一个示例中 `getValidatedRouterParams`，对于 Zod 会是这样：
 
@@ -163,16 +205,16 @@ import { z } from "zod/v4";
 
 const contentSchema = z.object({
   topic: z.string().min(1),
-  uuid: z.string().uuid(),
+  uuid: z.uuid(),
 });
 
 app.all("/content/:topic/:uuid", async (event) => {
   const params = await getValidatedRouterParams(event, contentSchema.safeParse);
   if (!params.success) {
-    // 处理验证错误
-    return `验证失败：\n${z.prettifyError(params.error)}`;
+    // Handle validation errors
+    return `Validation failed:\n${z.prettifyError(params.error)}`;
   }
-  return `您正在查找 topic 为 "${params.data.topic}" 且 uuid 为 "${params.data.uuid}" 的内容。`;
+  return `You are looking for content with topic "${params.data.topic}" and uuid "${params.data.uuid}".`;
 });
 ```
 

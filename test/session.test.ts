@@ -118,6 +118,30 @@ describeMatrix("session", (t, { it, expect }) => {
     });
   });
 
+  it("varies by cookie when a cookie-backed session is read", async () => {
+    t.app.get("/read-only", async (event) => {
+      event.res.headers.set("vary", "accept-encoding");
+      await getSession(event, sessionConfig);
+      return "ok";
+    });
+
+    const result = await t.fetch("/read-only", { headers: { Cookie: cookie } });
+
+    expect(result.headers.get("vary")).toBe("accept-encoding, cookie");
+  });
+
+  it("varies by cookie on error responses after a cookie-backed session is read", async () => {
+    t.app.get("/read-then-throw", async (event) => {
+      await getSession(event, sessionConfig);
+      throw new HTTPError({ status: 403 });
+    });
+
+    const result = await t.fetch("/read-then-throw", { headers: { Cookie: cookie } });
+
+    expect(result.status).toBe(403);
+    expect(result.headers.get("vary")).toBe("cookie");
+  });
+
   it("clearSession sets maxAge=0 to delete cookie", async () => {
     t.app.get("/clear", async (event) => {
       await clearSession(event, sessionConfig);
@@ -668,6 +692,23 @@ describeMatrix("session", (t, { it, expect }) => {
 
     const body = await res.json();
     expect(body.session.data.token).toBe(token);
+  });
+
+  it("clearSession deletes chunks written earlier in the same request", async () => {
+    const config: SessionConfig = { name: "h3-chunk-clear", password: sessionConfig.password };
+    t.app.get("/chunk-clear", async (event) => {
+      await updateSession(event, config, { big: "x".repeat(5000) });
+      await clearSession(event, config);
+      return "ok";
+    });
+    const res = await t.fetch("/chunk-clear");
+    const cookies = res.headers.getSetCookie();
+    expect(cookies.map((c) => c.split("=")[0])).toEqual([
+      "h3-chunk-clear",
+      "h3-chunk-clear.1",
+      "h3-chunk-clear.2",
+    ]);
+    expect(cookies.every((c) => c.includes("Max-Age=0"))).toBe(true);
   });
 
   it("keeps loaded session data prototype-free", async () => {

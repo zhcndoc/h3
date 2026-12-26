@@ -3,7 +3,7 @@ import { HTTPError } from "../error.ts";
 import { decodePreservingSeparators, withoutTrailingSlash } from "./internal/path.ts";
 import { isCanonicalPath } from "./path.ts";
 import { getType, getExtension } from "./internal/mime.ts";
-import { isCacheMatch } from "./internal/cache.ts";
+import { isCacheMatch, isPreconditionFailed } from "./internal/cache.ts";
 import { HTTPResponse } from "../response.ts";
 
 export interface StaticAssetMeta {
@@ -47,7 +47,13 @@ export interface ServeStaticOptions {
   encodings?: Record<string, string>;
 
   /**
-   * Default index file to serve when the path is a directory
+   * Candidate names tried, in order, when the exact path is not found.
+   *
+   * - Entries starting with `.` are extension fallbacks appended to the path
+   *   (e.g. `".html"` resolves `/about` to `/about.html`).
+   * - Other entries are directory index files joined with `/`; the leading slash
+   *   is optional (`"/index.html"` and `"index.html"` both resolve `/` to
+   *   `/index.html` and `/docs` to `/docs/index.html`).
    *
    * @default ["/index.html"]
    */
@@ -92,11 +98,14 @@ export interface ServeStaticOptions {
  * literal `%2f`, never a boundary). RFC 3986's reserved set stays encoded, so an
  * `id` can never grow a `?` or `#` that would truncate it in a URL.
  *
- * Two things `serveStatic` cannot enforce for filesystem-backed assets:
+ * Three things `serveStatic` cannot enforce for filesystem-backed assets:
  * **case-insensitive filesystems** (macOS, Windows) need both sides of any
  * allow/deny check case-folded (otherwise `/SECRET.env` slips past a check for
- * `/secret.env`), and **symlinks** need the resolved path re-asserted against
- * the asset root after following links (e.g. `realpath(target)`).
+ * `/secret.env`), Windows **file aliases** (NTFS streams like
+ * `/secret.env::$DATA`, 8.3 short names like `/SECRET~1.ENV`) open the same
+ * file under another name, so a check has to compare the resolved path, not
+ * the request spelling, and **symlinks** need the resolved path re-asserted
+ * against the asset root after following links (e.g. `realpath(target)`).
  */
 export async function serveStatic(
   event: H3Event,
@@ -240,6 +249,12 @@ export async function serveStatic(
     event.res.headers.set("etag", meta.etag);
   }
 
+  // RFC 9110 §13.2.2: `If-Match` / `If-Unmodified-Since` are evaluated before
+  // `If-None-Match` / `If-Modified-Since`.
+  if (isPreconditionFailed(event.req.headers, { etag: meta.etag, lastModified: mtimeDate })) {
+    throw new HTTPError({ status: 412, statusText: "Precondition Failed" });
+  }
+
   if (isCacheMatch(event.req.headers, { etag: meta.etag, lastModified: mtimeDate })) {
     return new HTTPResponse(null, {
       status: 304,
@@ -341,11 +356,26 @@ function idSearchPaths(id: string, encodings: string[], indexNames: string[]) {
   const ids: { id: string; assetId: string }[] = [];
 
   for (const suffix of ["", ...indexNames]) {
-    const assetId = `${id}${suffix}`;
+    const assetId = withIndexName(id, suffix);
     for (const encoding of [...encodings, ""]) {
       ids.push({ id: `${assetId}${encoding}`, assetId });
     }
   }
 
   return ids;
+}
+
+/**
+ * Resolve an `indexNames` entry against the request path `id`.
+ *
+ * Entries starting with `.` are extension fallbacks appended as-is (`/about` → `/about.html`).
+ * Other entries are index files joined on a single `/`, with leading slashes optional
+ * (`/` → `/index.html`, `/docs` → `/docs/index.html`).
+ */
+function withIndexName(id: string, name: string): string {
+  if (!name || name[0] === ".") {
+    return id + name;
+  }
+  const file = name.replace(/^\/+/, "");
+  return !file ? id : id === "/" ? `/${file}` : `${id}/${file}`;
 }

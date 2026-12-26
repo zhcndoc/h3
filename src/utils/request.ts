@@ -33,12 +33,23 @@ export function requestWithURL(req: ServerRequest, url: string): ServerRequest {
       const value = Reflect.get(target, prop);
       // Never memoize `bodyUsed`: it flips when the body is consumed.
       if (prop === "bodyUsed") return value;
+      // The clone has to carry the overridden url, not the original one.
+      if (prop === "clone" && typeof value === "function") {
+        return (cache.clone = () => requestWithURL(value.call(target), url));
+      }
       // Methods are bound so they run against the real request (private field
-      // brand checks), but `constructor` has to keep its identity for
-      // `req.constructor === Request` style duck-typing.
-      cache[prop] =
-        typeof value === "function" && prop !== "constructor" ? value.bind(target) : value;
-      return cache[prop];
+      // brand checks), except `constructor` (`req.constructor === Request`
+      // duck-typing) and non-configurable read-only own properties (Proxy [[Get]]
+      // invariant, e.g. srvx's Bun `waitUntil`).
+      let resolved = value;
+      if (typeof value === "function" && prop !== "constructor") {
+        const own = Object.getOwnPropertyDescriptor(target, prop);
+        if (!own || own.configurable || own.writable !== false) {
+          resolved = value.bind(target);
+        }
+      }
+      cache[prop] = resolved;
+      return resolved;
     },
     set(target, prop, value) {
       // Writes go to the request, so drop the stale memo (except the shadowed url).
@@ -111,33 +122,33 @@ export function toRequest(
  */
 export function getQuery<
   T,
-  Event extends H3Event | HTTPEvent = HTTPEvent,
-  _T = Exclude<InferEventInput<"query", Event, T>, undefined>,
->(event: Event): _T {
+  TEvent extends H3Event | HTTPEvent = HTTPEvent,
+  TQuery = Exclude<InferEventInput<"query", TEvent, T>, undefined>,
+>(event: TEvent): TQuery {
   const url = (event as H3Event).url || new URL(event.req.url);
-  return parseQuery(url.search.slice(1)) as _T;
+  return parseQuery(url.search.slice(1)) as TQuery;
 }
 
-export function getValidatedQuery<Event extends HTTPEvent, S extends StandardSchemaV1<any, any>>(
-  event: Event,
+export function getValidatedQuery<TEvent extends HTTPEvent, S extends StandardSchemaV1<any, any>>(
+  event: TEvent,
   validate: S,
   options?: { onError?: (result: FailureResult) => ErrorDetails },
 ): Promise<InferOutput<S>>;
 export function getValidatedQuery<
-  Event extends HTTPEvent,
-  OutputT,
-  InputT = InferEventInput<"query", Event, OutputT>,
+  TEvent extends HTTPEvent,
+  TOutput,
+  TInput = InferEventInput<"query", TEvent, TOutput>,
 >(
-  event: Event,
-  validate: (data: InputT) => ValidateResult<OutputT> | Promise<ValidateResult<OutputT>>,
-  options?: {
-    onError?: () => ErrorDetails;
-  },
-): Promise<OutputT>;
+  event: TEvent,
+  validate: (data: TInput) => ValidateResult<TOutput> | Promise<ValidateResult<TOutput>>,
+  options?: { onError?: (result: FailureResult) => ErrorDetails },
+): Promise<TOutput>;
 /**
  * Get the query param from the request URL validated with validate function.
  *
  * You can use a simple function to validate the query object or use a Standard-Schema compatible library like `zod` to define a schema.
+ *
+ * Query values are strings when a key appears once and string arrays when it appears multiple times. H3 does not infer that one value should become an array based on the schema; use a schema transform to choose that behavior. For nested query syntax, parse `event.url.search` with a custom parser and pass the result to your validator directly; `getValidatedQuery` uses H3's flat parser.
  *
  * @example
  * app.get("/", async (event) => {
@@ -155,6 +166,21 @@ export function getValidatedQuery<
  *       key: z.string(),
  *     }),
  *   );
+ * });
+ * @example
+ * import { z } from "zod";
+ *
+ * const stringOrRepeatedStrings = z.union([
+ *   z.string().transform((value) => [value]),
+ *   z.array(z.string()),
+ * ]);
+ *
+ * app.get("/", async (event) => {
+ *   const query = await getValidatedQuery(
+ *     event,
+ *     z.object({ tag: stringOrRepeatedStrings.optional() }),
+ *   );
+ *   // query.tag is string[] | undefined
  * });
  * @example
  * import * as v from "valibot";
@@ -175,7 +201,7 @@ export function getValidatedQuery<
  * });
  *
  * @param event The H3Event passed by the handler.
- * @param validate The function to use for query validation. It will be called passing the read request query. If the result is not false, the parsed query will be returned.
+ * @param validate The function to use for query validation. It will be called passing the read request query. If it returns `true` or `undefined`, the parsed query will be returned. Any other value except `false` (including `null`) is returned as the result.
  * @param options Optional options. If provided, the `onError` function will be called with the validation issues if validation fails.
  * @throws If the validation function returns `false` or throws, a validation error will be thrown.
  * @return {*} The `Object`, `Array`, `String`, `Number`, `Boolean`, or `null` value corresponding to the request query.
@@ -228,7 +254,7 @@ export function getRouterParams(
 ): NonNullable<H3Event["context"]["params"]> {
   // Fallback object needs to be returned in case router is not used (#149)
   const context = getEventContext<H3EventContext>(event);
-  let params = (context.params || {}) as NonNullable<H3Event["context"]["params"]>;
+  let params = context.params || {};
   if (opts.decode) {
     params = { ...params };
     for (const key in params) {
@@ -244,8 +270,8 @@ export function getRouterParams(
   return params;
 }
 
-export function getValidatedRouterParams<Event extends HTTPEvent, S extends StandardSchemaV1>(
-  event: Event,
+export function getValidatedRouterParams<TEvent extends HTTPEvent, S extends StandardSchemaV1>(
+  event: TEvent,
   validate: S,
   options?: {
     decode?: boolean;
@@ -253,17 +279,17 @@ export function getValidatedRouterParams<Event extends HTTPEvent, S extends Stan
   },
 ): Promise<InferOutput<S>>;
 export function getValidatedRouterParams<
-  Event extends HTTPEvent,
-  OutputT,
-  InputT = InferEventInput<"routerParams", Event, OutputT>,
+  TEvent extends HTTPEvent,
+  TOutput,
+  TInput = InferEventInput<"routerParams", TEvent, TOutput>,
 >(
-  event: Event,
-  validate: (data: InputT) => ValidateResult<OutputT> | Promise<ValidateResult<OutputT>>,
+  event: TEvent,
+  validate: (data: TInput) => ValidateResult<TOutput> | Promise<ValidateResult<TOutput>>,
   options?: {
     decode?: boolean;
-    onError?: () => ErrorDetails;
+    onError?: (result: FailureResult) => ErrorDetails;
   },
-): Promise<OutputT>;
+): Promise<TOutput>;
 /**
  * Get matched route params and validate with validate function.
  *
@@ -311,7 +337,7 @@ export function getValidatedRouterParams<
  * });
  *
  * @param event The H3Event passed by the handler.
- * @param validate The function to use for router params validation. It will be called passing the read request router params. If the result is not false, the parsed router params will be returned.
+ * @param validate The function to use for router params validation. It will be called passing the read request router params. If it returns `true` or `undefined`, the parsed router params will be returned. Any other value except `false` (including `null`) is returned as the result.
  * @param options Optional options. If provided, the `onError` function will be called with the validation issues if validation fails.
  * @throws If the validation function returns `false` or throws, a validation error will be thrown.
  * @return {*} The `Object`, `Array`, `String`, `Number`, `Boolean`, or `null` value corresponding to the request router params.
@@ -427,7 +453,7 @@ export function assertMethod(
  *
  * If `xForwardedHost` is `true`, it will use the `x-forwarded-host` header if it exists.
  *
- * If no host header is found, it will return an empty string.
+ * Without a host header, as in HTTP/2 requests, it falls back to the host of the request URL, and else returns an empty string.
  *
  * **Security:** The returned host reflects the client-supplied `Host` (or
  * `X-Forwarded-Host`) header and can be spoofed. Do not trust it for security
@@ -448,7 +474,13 @@ export function getRequestHost(event: HTTPEvent, opts: { xForwardedHost?: boolea
       return xForwardedHost;
     }
   }
-  return event.req.headers.get("host") || "";
+  const host = event.req.headers.get("host");
+  if (host) {
+    return host;
+  }
+  const url =
+    (event as H3Event).url || (URL.canParse(event.req.url) ? new URL(event.req.url) : undefined);
+  return url?.host || "";
 }
 
 /**

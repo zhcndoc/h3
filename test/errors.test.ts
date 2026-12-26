@@ -6,6 +6,52 @@ import { describeMatrix } from "./_setup.ts";
 describeMatrix("errors", (t, { it, expect, describe }) => {
   const consoleMock = ((globalThis.console.error as any) = vi.fn());
 
+  describe("404 fast path (no onError, non-debug)", () => {
+    it("renders the same body as the HTTPError path", async () => {
+      const url = "/missing-equivalence";
+      t.app.config.debug = false;
+      t.app.config.onError = undefined;
+      const fast = await t.fetch(url);
+      const fastBody = await fast.text();
+
+      t.app.config.onError = t.hooks.onError;
+      const slow = await t.fetch(url);
+      const slowBody = await slow.text();
+
+      expect(fast.status).toBe(404);
+      expect(slow.status).toBe(404);
+      expect(fastBody).toBe(slowBody);
+      expect(fast.headers.get("content-type")).toBe("application/json;charset=UTF-8");
+      expect(JSON.parse(fastBody)).toEqual({
+        status: 404,
+        message: expect.stringMatching(/^Cannot find any route matching \[GET\] /),
+      });
+    });
+
+    it("strips the HEAD body without an onError hook", async () => {
+      t.app.config.debug = false;
+      t.app.config.onError = undefined;
+      const res = await t.fetch("/missing-fast-head", { method: "HEAD" });
+      expect(res.status).toBe(404);
+      expect(res.headers.get("content-length")).toBeNull();
+      expect(await res.text()).toBe("");
+    });
+
+    it("keeps only errHeaders staged before the miss", async () => {
+      t.app.config.debug = false;
+      t.app.config.onError = undefined;
+      t.app.use((event) => {
+        event.res.headers.set("x-success", "1");
+        event.res.errHeaders.set("access-control-allow-origin", "*");
+      });
+      const res = await t.fetch("/missing-fast-errheaders");
+      expect(res.status).toBe(404);
+      expect(res.headers.get("access-control-allow-origin")).toBe("*");
+      expect(res.headers.get("x-success")).toBeNull();
+      expect(res.headers.get("content-type")).toBe("application/json;charset=UTF-8");
+    });
+  });
+
   describe("error response bodies", () => {
     for (const withOnError of [false, true]) {
       const hook = withOnError ? "with onError" : "without onError";
@@ -148,6 +194,25 @@ describeMatrix("errors", (t, { it, expect, describe }) => {
         message: "Invalid Input",
       },
     });
+  });
+
+  it("logs an unhandled error once when onError returns nothing", async () => {
+    const log = vi.mocked(console.error);
+    log.mockReset();
+    const original = Object.assign(new Error("Upstream failure"), { status: 401 });
+    t.app.get("/api/unhandled", () => {
+      throw original;
+    });
+
+    const res = await t.fetch("/api/unhandled");
+
+    expect(res.status).toBe(401);
+    expect(t.errors).toHaveLength(1);
+    expect(log).toHaveBeenCalledTimes(1);
+    expect(log).toHaveBeenCalledWith(t.errors[0]);
+    expect(t.errors[0].unhandled).toBe(true);
+    expect(t.errors[0].cause).toBe(original);
+    t.errors = [];
   });
 
   it("can access original error", async () => {
@@ -455,5 +520,45 @@ describeMatrix("errors", (t, { it, expect, describe }) => {
 
     const res = await t.fetch("/");
     expect(res.status).toBe(418);
+  });
+
+  it("merges errHeaders Vary with HTTPError's own Vary", async () => {
+    t.app.use((event) => {
+      event.res.headers.set("vary", "Accept-Encoding");
+      event.res.errHeaders.set("vary", "Origin");
+    });
+    t.app.get("/", () => {
+      throw new HTTPError({ status: 401, headers: { Vary: "Cookie" } });
+    });
+
+    const res = await t.fetch("/");
+    expect(res.status).toBe(401);
+    expect(res.headers.get("vary")).toBe("Cookie, Origin");
+  });
+
+  it("lets errHeaders replace an error's own header of the same name", async () => {
+    t.app.use((event) => {
+      event.res.errHeaders.set("cache-control", "no-store");
+      event.res.errHeaders.append("vary", "Origin");
+    });
+    t.app.get("/thrown", () => {
+      throw new HTTPError({
+        status: 404,
+        headers: { "cache-control": "public, max-age=60", vary: "Cookie" },
+      });
+    });
+    t.app.get("/returned", () => {
+      return new Response("missing", {
+        status: 404,
+        headers: { "cache-control": "public, max-age=60", vary: "Cookie" },
+      });
+    });
+
+    for (const path of ["/thrown", "/returned"]) {
+      const res = await t.fetch(path);
+      expect(res.status, path).toBe(404);
+      expect(res.headers.get("cache-control"), path).toBe("no-store");
+      expect(res.headers.get("vary"), path).toBe("Cookie, Origin");
+    }
   });
 });

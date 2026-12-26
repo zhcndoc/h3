@@ -27,6 +27,8 @@ export interface Session<T extends SessionDataT = SessionDataT> {
   [kGetSession]?: Promise<Session<T>>;
   /** Set on a session created in-memory for this request and not yet persisted */
   [kSessionNew]?: true;
+  /** Set by `unsealSession` when only the legacy (1-iteration) seal options verified */
+  [kLegacySeal]?: true;
 }
 
 export interface SessionManager<T extends SessionDataT = SessionDataT> {
@@ -196,9 +198,9 @@ export async function getSession<T extends SessionData = SessionData>(
     const promise = unsealSession(event, config, sealedSession)
       .catch(() => {})
       .then(async (unsealed) => {
-        const legacySeal = unsealed && (unsealed as any)[kLegacySeal];
+        const legacySeal = unsealed && unsealed[kLegacySeal];
         if (legacySeal) {
-          delete (unsealed as any)[kLegacySeal];
+          delete unsealed[kLegacySeal];
         }
         // `JSON.parse` yields plain objects; keep live data prototype-free so a
         // `__proto__` key in a later `updateSession` cannot swap its prototype.
@@ -211,10 +213,13 @@ export async function getSession<T extends SessionData = SessionData>(
         // reseal under idleTimeout to slide the window (see `shouldSlide`). A
         // session that failed to unseal has no id and is replaced below, so
         // resealing it here is wasted work.
-        if (session.id && sessionFromCookie && (legacySeal || shouldSlide(session, config))) {
-          await updateSession(event, config);
+        if (session.id && sessionFromCookie) {
+          appendVaryCookie(event);
+          if (legacySeal || shouldSlide(session, config)) {
+            await updateSession(event, config);
+          }
         }
-        return session as Session<T>;
+        return session;
       });
     context.sessions![sessionName][kGetSession] = promise;
     await promise;
@@ -229,6 +234,23 @@ export async function getSession<T extends SessionData = SessionData>(
   }
 
   return session;
+}
+
+/**
+ * The response depends on the session cookie: declare it in `Vary` so a shared
+ * cache keyed by URL does not serve it to another client. Staged on error
+ * headers too, since error responses only receive those.
+ */
+function appendVaryCookie(event: HTTPEvent): void {
+  const res = (event as H3Event).res;
+  if (!res) {
+    return;
+  }
+  for (const headers of [res.headers, res.errHeaders]) {
+    if (!/(?:^|,)\s*(?:\*|cookie)\s*(?:,|$)/i.test(headers.get("vary") || "")) {
+      headers.append("vary", "cookie");
+    }
+  }
 }
 
 type SessionUpdate<T extends SessionData = SessionData> =
@@ -247,7 +269,7 @@ export async function updateSession<T extends SessionData = SessionData>(
 
   // Access current session
   const context = getEventContext<H3EventContext>(event);
-  const session: Session<T> =
+  const session =
     (context.sessions?.[sessionName] as Session<T>) || (await getSession<T>(event, config));
 
   // Update session data if provided
@@ -287,7 +309,7 @@ export async function sealSession<T extends SessionData = SessionData>(
 
   // Access current session
   const context = getEventContext<H3EventContext>(event);
-  const session: Session<T> =
+  const session =
     (context.sessions?.[sessionName] as Session<T>) || (await getSession<T>(event, config));
 
   if (config.idleTimeout) {
@@ -343,7 +365,7 @@ export async function unsealSession(
       integrity: { ...sealOptions.integrity, iterations: 1 },
     })) as Partial<Session>;
     if (unsealed) {
-      (unsealed as any)[kLegacySeal] = true;
+      unsealed[kLegacySeal] = true;
     }
   }
   // Absolute lifetime, counted from when the session was created
@@ -373,7 +395,7 @@ export function clearSession(event: HTTPEvent, config: Partial<SessionConfig>): 
   const context = getEventContext<H3EventContext>(event);
   const sessionName = config.name || DEFAULT_SESSION_NAME;
   if (context.sessions?.[sessionName]) {
-    delete context.sessions![sessionName];
+    delete context.sessions[sessionName];
   }
   if ((event as H3Event).res && config.cookie !== false) {
     deleteChunkedCookie(event as H3Event, sessionName, {

@@ -1,14 +1,20 @@
 import { FastResponse } from "srvx";
 import { HTTPError } from "./error.ts";
 import { isJSONSerializable } from "./utils/internal/object.ts";
+import { mergeStagedHeaders } from "./utils/internal/staged-headers.ts";
 import { sanitizeStatusCode, sanitizeStatusMessage } from "./utils/sanitize.ts";
-import { kEventDispose, type DisposeState } from "./utils/internal/dispose.ts";
 
 import type { H3Config } from "./types/h3.ts";
-import { kEventRes, kEventResHeaders, kEventResErrHeaders, type H3Event } from "./event.ts";
+import {
+  kEventDispose,
+  kEventRes,
+  kEventResHeaders,
+  kEventResErrHeaders,
+  type H3Event,
+} from "./event.ts";
 
-export const kNotFound: symbol = /* @__PURE__ */ Symbol.for("h3.notFound");
-export const kHandled: symbol = /* @__PURE__ */ Symbol.for("h3.handled");
+export const kNotFound: unique symbol = /* @__PURE__ */ Symbol.for("h3.notFound");
+export const kHandled: unique symbol = /* @__PURE__ */ Symbol.for("h3.handled");
 
 export function toResponse(
   val: unknown,
@@ -19,7 +25,7 @@ export function toResponse(
     return (val as Promise<unknown>).then(
       (resolvedVal) => toResponse(resolvedVal, event, config),
       (r) => toResponse(toError(r), event, config),
-    ) as Promise<Response>;
+    );
   }
 
   let response: Response | Promise<Response>;
@@ -36,27 +42,28 @@ export function toResponse(
   if (onResponse) {
     // onResponse is a terminal side-effect hook (returns void). A throw/rejection here must not
     // escape the lifecycle (onError already ran); absorb and log it (consistent with dispose
-    // callbacks), then still return the already-built response. The hook is invoked inside `.then`
-    // so a synchronous throw is caught too (not just a rejected promise).
-    return Promise.resolve()
-      .then(() => onResponse(response as Response, event))
-      .catch((error) => {
-        if (!config.silent) console.error(error);
-      })
-      .then(
-        () =>
-          ((event as any)[kEventDispose] as DisposeState | undefined)?.observe(
-            response as Response,
-            val,
-          ) ?? (response as Response),
-      );
+    // callbacks), then still return the already-built response. A sync hook runs inline so the
+    // response stays synchronous; the promise chain is only paid for when the hook returns a
+    // thenable (reading `.then` inside `try` so a throwing getter is absorbed too).
+    const logError = (error: unknown) => {
+      if (!config.silent) console.error(error);
+    };
+    try {
+      const hookRes = onResponse(response as Response, event);
+      if (typeof (hookRes as PromiseLike<unknown>)?.then === "function") {
+        return Promise.resolve(hookRes)
+          .catch(logError)
+          .then(() => observeDispose(event, response as Response, val));
+      }
+    } catch (error) {
+      logError(error);
+    }
   }
-  return (
-    ((event as any)[kEventDispose] as DisposeState | undefined)?.observe(
-      response as Response,
-      val,
-    ) ?? (response as Response)
-  );
+  return observeDispose(event, response as Response, val);
+}
+
+function observeDispose(event: H3Event, response: Response, val: unknown): Response {
+  return event[kEventDispose]?.observe(response, val) ?? response;
 }
 
 /**
@@ -93,6 +100,10 @@ export function toError(value: unknown): unknown {
  */
 const kHTTPResponse: unique symbol = /* @__PURE__ */ Symbol.for("h3.HTTPResponse");
 
+interface HTTPResponseBrand {
+  [kHTTPResponse]?: true;
+}
+
 export class HTTPResponse {
   #headers?: Headers;
   #init?: Pick<ResponseInit, "status" | "statusText" | "headers"> | undefined;
@@ -124,23 +135,28 @@ export class HTTPResponse {
 }
 
 // Assigned on the prototype (not as a class field) to keep it out of the public type surface.
-(HTTPResponse.prototype as any)[kHTTPResponse] = true;
+(HTTPResponse.prototype as HTTPResponseBrand)[kHTTPResponse] = true;
 
 function prepareResponse(
   val: unknown,
   event: H3Event,
   config: H3Config,
   nested?: boolean,
+  logged?: unknown,
 ): Response | Promise<Response> {
   if (val === kHandled) {
     return new FastResponse(null);
   }
 
   if (val === kNotFound) {
-    val = new HTTPError({
+    const body = {
       status: 404,
       message: `Cannot find any route matching [${event.req.method}] ${event.url}`,
-    });
+    };
+    val =
+      config.debug || config.onError
+        ? new HTTPError(body)
+        : new FastResponse(JSON.stringify(body), { status: 404, headers: jsonHeaders });
   }
 
   if (val && val instanceof Error) {
@@ -153,37 +169,31 @@ function prepareResponse(
         error.stack = val.stack;
       }
     }
-    if (error.unhandled && !config.silent) {
+    // `logged` is the value already logged before `onError`, rendered again when the hook returns nothing
+    if (error.unhandled && !config.silent && val !== logged) {
       console.error(error);
     }
     const { onError } = config;
-    const errHeaders: Headers | undefined = (event as any)[kEventRes]?.[kEventResErrHeaders];
+    const errHeaders = event[kEventRes]?.[kEventResErrHeaders];
     if (onError && !nested) {
       return Promise.resolve()
         .then(() => onError(error, event))
         .catch(toError)
-        .then((newVal) => prepareResponse(newVal ?? val, event, config, true));
+        .then((newVal) => prepareResponse(newVal ?? val, event, config, true, val));
     }
     // `errorResponse` merges `errHeaders` into the response it builds, so clear the
     // prepared response before rendering. With `onError` configured the rendered
     // Response is passed back through `prepareResponse`, which would otherwise merge
     // `errHeaders` a second time — harmless for single-valued headers (`set`), but
     // `set-cookie` is appended and would be duplicated.
-    (event as any)[kEventRes] = undefined;
+    event[kEventRes] = undefined;
     val = errorResponse(error, config.debug, errHeaders);
   }
 
   // Only set if event.res.headers is accessed
-  const preparedRes:
-    | undefined
-    | {
-        status?: number;
-        statusText?: string;
-        [kEventResHeaders]?: Headers;
-        [kEventResErrHeaders]?: Headers;
-      } = (event as any)[kEventRes];
+  const preparedRes = event[kEventRes];
   let preparedHeaders = preparedRes?.[kEventResHeaders];
-  (event as any)[kEventRes] = undefined; // Clear prepared response to avoid duplication
+  event[kEventRes] = undefined; // Clear prepared response to avoid duplication
 
   if (!(val instanceof Response)) {
     const res = prepareResponseBody(val, event, config);
@@ -200,7 +210,7 @@ function prepareResponse(
       statusText: rawStatusText === undefined ? undefined : sanitizeStatusMessage(rawStatusText),
       headers:
         res.headers && preparedHeaders
-          ? mergeHeaders(res.headers, preparedHeaders)
+          ? mergeStagedHeaders(new Headers(res.headers), preparedHeaders)
           : res.headers || preparedHeaders,
     });
   }
@@ -215,40 +225,41 @@ function prepareResponse(
   // Merge prepared headers unless there is nothing to merge or a custom error
   // render is returned from `onError`. `event.res.headers` is created lazily on first
   // access, so it can be present but empty -- nothing to merge then either.
-  if (preparedHeaders && !nested && !preparedHeaders.keys().next().done) {
+  // Never rebuild a 101 upgrade: the copy drops platform-specific state such as
+  // workerd's `Response.webSocket`, and workerd rejects a 101 without one (#1628).
+  if (preparedHeaders && !nested && !preparedHeaders.keys().next().done && val.status !== 101) {
     // Never merge *into* `val.headers`: the handler owns that `Response` and may reuse it
     // (module-level constant, memoized fallback, ...). Merging in place makes
     // request-scoped headers stick to it permanently, and because `set-cookie` is
     // appended rather than set, one request's session cookie would then be re-emitted to
     // every later client receiving that same object. Build a new response instead.
-    return new FastResponse(nullBody(event.req.method, val.status) ? null : val.body, {
-      status: val.status,
-      statusText: val.statusText,
-      headers: mergeHeaders(val.headers, preparedHeaders),
-    }) as Response;
+    const stripBody = !!nullBody(event.req.method, val.status);
+    const headers = mergeStagedHeaders(new Headers(val.headers), preparedHeaders);
+    // srvx's Node `FastResponse` copies itself without reading `.body`, which would build the
+    // native `Response` (chunked instead of `content-length`, and a locked stream on reuse).
+    return (
+      (val as { _withHeaders?: (headers: Headers, nullBody?: boolean) => Response })._withHeaders?.(
+        headers,
+        stripBody,
+      ) ||
+      new FastResponse(stripBody ? null : val.body, {
+        status: val.status,
+        statusText: val.statusText,
+        headers,
+      })
+    );
   }
 
   // Strip the body for HEAD requests (runtimes usually do this, but keep
   // self-consistent for web-mode / service-worker consumers). Covers the
   // in-place merge path above, which previously returned the body intact.
   return event.req.method === "HEAD" && val.body !== null
-    ? (new FastResponse(null, {
+    ? new FastResponse(null, {
         status: val.status,
         statusText: val.statusText,
         headers: val.headers,
-      }) as Response)
+      })
     : val;
-}
-
-function mergeHeaders(base: HeadersInit, overrides: Headers, target = new Headers(base)): Headers {
-  for (const [name, value] of overrides) {
-    if (name === "set-cookie") {
-      target.append(name, value);
-    } else {
-      target.set(name, value);
-    }
-  }
-  return target;
 }
 
 const frozen =
@@ -301,7 +312,7 @@ function prepareResponseBody(
   }
 
   // Partial Response
-  if (val instanceof HTTPResponse || (val as any)?.[kHTTPResponse] === true) {
+  if (val instanceof HTTPResponse || (val as HTTPResponseBrand)[kHTTPResponse] === true) {
     return val;
   }
 
@@ -356,11 +367,12 @@ function nullBody(method: string, status: number | undefined): boolean | 0 | und
 }
 
 function errorResponse(error: HTTPError, debug?: boolean, errHeaders?: Headers): Response {
-  let headers: Headers = error.headers
-    ? mergeHeaders(jsonHeaders, error.headers)
-    : new Headers(jsonHeaders);
+  const headers = new Headers(jsonHeaders);
+  if (error.headers) {
+    mergeStagedHeaders(headers, error.headers);
+  }
   if (errHeaders) {
-    headers = mergeHeaders(headers, errHeaders);
+    mergeStagedHeaders(headers, errHeaders);
   }
   return new FastResponse(
     JSON.stringify(

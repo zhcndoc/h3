@@ -4,12 +4,13 @@ import { fromNodeHandler } from "../src/adapters.ts";
 import { withBase } from "../src/utils/base.ts";
 import { HTTPError } from "../src/error.ts";
 import { onError, onResponse } from "../src/utils/middleware.ts";
-import { onDispose } from "../src/index.ts";
+import { HTTPResponse, onDispose } from "../src/index.ts";
 import { setCookie } from "../src/utils/cookie.ts";
 import { handleCors } from "../src/utils/cors.ts";
+import { FastResponse } from "srvx";
 import { describeMatrix } from "./_setup.ts";
 
-describeMatrix("app", (t, { it, expect }) => {
+describeMatrix("app", (t, { it, expect, describe }) => {
   it("can return JSON directly", async () => {
     t.app.get("/api", (event) => ({ url: event.url.pathname }));
     const res = await t.fetch("/api");
@@ -495,6 +496,36 @@ describeMatrix("app", (t, { it, expect }) => {
     },
   );
 
+  it.skipIf(t.target !== "node")(
+    "fromNodeHandler middleware removes its response listeners once it calls next()",
+    async () => {
+      // Every node middleware shares the same `res`: listeners left behind by
+      // layers that already passed control on pile up (MaxListenersExceededWarning)
+      const listenerCounts: Record<string, number>[] = [];
+      t.app.get(
+        "/",
+        fromNodeHandler((_req, res) => {
+          listenerCounts.push(
+            Object.fromEntries(
+              ["close", "finish", "error", "pipe"].map((name) => [name, res.listenerCount(name)]),
+            ),
+          );
+          res.end("ok");
+        }),
+      );
+
+      expect(await t.fetch("/").then((r) => r.text())).toBe("ok");
+
+      for (let i = 0; i < 15; i++) {
+        t.app.use(fromNodeHandler((_req, _res, next) => next()));
+      }
+      expect(await t.fetch("/").then((r) => r.text())).toBe("ok");
+
+      expect(listenerCounts).toHaveLength(2);
+      expect(listenerCounts[1]).toEqual(listenerCounts[0]);
+    },
+  );
+
   it("set headers via event.res + Response (mutable)", async () => {
     t.app.use((event) => {
       event.res.headers.set("x-from-event", "1");
@@ -604,5 +635,210 @@ describeMatrix("app", (t, { it, expect }) => {
     });
     const res = await t.fetch("/multi");
     expect(res.headers.getSetCookie()).toEqual(["a=1; Path=/", "b=2; Path=/", "staged=s; Path=/"]);
+  });
+
+  it("serves a reused FastResponse with prepared headers on repeated requests", async () => {
+    // Merging used to read `val.body`, which on Node materializes the `NodeResponse` and locks
+    // its stream: the 2nd request then failed with `ERR_INVALID_STATE` (#1715).
+    const shared = new FastResponse("hello");
+    t.app.get("/shared", (event) => {
+      event.res.headers.set("x-staged", "1");
+      return shared;
+    });
+    for (let i = 0; i < 3; i++) {
+      const res = await t.fetch("/shared");
+      expect(res.status).toBe(200);
+      expect(res.headers.get("x-staged")).toBe("1");
+      expect(await res.text()).toBe("hello");
+    }
+    expect(shared.headers.has("x-staged")).toBe(false);
+  });
+
+  it.skipIf(t.target !== "node")(
+    "sends content-length for a FastResponse merged with prepared headers",
+    async () => {
+      t.app.get("/merged", (event) => {
+        event.res.headers.set("x-staged", "1");
+        return new FastResponse("hello");
+      });
+      const res = await t.fetch("/merged");
+      expect(res.headers.get("x-staged")).toBe("1");
+      expect(res.headers.get("content-length")).toBe("5");
+      expect(res.headers.get("transfer-encoding")).toBeNull();
+      expect(res.headers.get("content-type")).toMatch(/^text\/plain/);
+      expect(await res.text()).toBe("hello");
+    },
+  );
+
+  it.skipIf(t.target !== "node")(
+    "releases the body of a FastResponse merged with prepared headers on HEAD",
+    async () => {
+      const cancel = vi.fn();
+      t.app.get("/stream", (event) => {
+        event.res.headers.set("x-staged", "1");
+        return new FastResponse(new ReadableStream({ cancel }));
+      });
+      const res = await t.fetch("/stream", { method: "HEAD" });
+      expect(res.status).toBe(200);
+      expect(res.headers.get("x-staged")).toBe("1");
+      await vi.waitFor(() => expect(cancel).toHaveBeenCalled());
+    },
+  );
+
+  it("merges prepared Server-Timing and Set-Cookie into a returned FastResponse", async () => {
+    t.app.get("/", (event) => {
+      event.res.headers.append("server-timing", "staged;dur=1");
+      setCookie(event, "staged", "s");
+      const headers = new Headers({ "server-timing": "own;dur=2" });
+      headers.append("set-cookie", "own=1; Path=/");
+      return new FastResponse("hi", { headers });
+    });
+    const res = await t.fetch("/");
+    expect(res.headers.get("server-timing")).toBe("own;dur=2, staged;dur=1");
+    expect(res.headers.getSetCookie()).toEqual(["own=1; Path=/", "staged=s; Path=/"]);
+    expect(await res.text()).toBe("hi");
+  });
+
+  it("merges prepared Vary with a returned Response's own Vary", async () => {
+    t.app.use((event) => {
+      event.res.headers.append("Vary", "Accept-Encoding");
+    });
+    const shared = new Response("hi", { headers: { Vary: "Cookie" } });
+    t.app.get("/", () => shared);
+
+    const res = await t.fetch("/");
+    expect(res.headers.get("vary")).toBe("Cookie, Accept-Encoding");
+    expect(shared.headers.get("vary")).toBe("Cookie");
+  });
+
+  it("merges CORS Vary: origin with a returned Response's own Vary", async () => {
+    t.app.use((event) => {
+      handleCors(event, { origin: ["https://example.com"] });
+    });
+    t.app.get("/", () => new Response("hi", { headers: { Vary: "Cookie" } }));
+
+    const res = await t.fetch("/", { headers: { origin: "https://example.com" } });
+    expect(res.headers.get("vary")).toBe("Cookie, origin");
+  });
+
+  it("merges prepared Vary with HTTPResponse and error Response errHeaders", async () => {
+    t.app.get("/http-res", (event) => {
+      event.res.headers.append("Vary", "Accept-Encoding");
+      return new HTTPResponse("hi", { headers: { Vary: "Cookie" } });
+    });
+    t.app.get("/err-res", (event) => {
+      event.res.headers.set("vary", "Accept-Encoding");
+      event.res.errHeaders.set("vary", "Origin");
+      return new Response("denied", { status: 401, headers: { Vary: "Cookie" } });
+    });
+
+    const httpRes = await t.fetch("/http-res");
+    expect(httpRes.headers.get("vary")).toBe("Cookie, Accept-Encoding");
+
+    const errRes = await t.fetch("/err-res");
+    expect(errRes.status).toBe(401);
+    expect(errRes.headers.get("vary")).toBe("Cookie, Origin");
+  });
+
+  // Which side wins when a prepared header meets the returned value's own header of the same
+  // name. The merge is header-agnostic on purpose: only the code staging a header knows whether it
+  // is a default or an override.
+  describe("prepared headers over a returned value's own", () => {
+    const own = { "x-own": "own", "cache-control": "private, no-store" };
+    const addRoutes = () => {
+      t.app.get("/response", () => new Response("hi", { headers: own }));
+      t.app.get("/http-response", () => new HTTPResponse("hi", { headers: own }));
+    };
+
+    it("replaces them when staged before the handler", async () => {
+      t.app.use((event) => {
+        event.res.headers.set("x-own", "staged");
+        event.res.headers.set("cache-control", "public, max-age=60");
+      });
+      addRoutes();
+      for (const path of ["/response", "/http-response"]) {
+        const res = await t.fetch(path);
+        expect(res.headers.get("x-own"), path).toBe("staged");
+        expect(res.headers.get("cache-control"), path).toBe("public, max-age=60");
+      }
+    });
+
+    it("replaces them when staged after next()", async () => {
+      t.app.use(async (event, next) => {
+        const res = await next();
+        event.res.headers.set("x-own", "staged");
+        event.res.headers.set("cache-control", "public, max-age=60");
+        return res;
+      });
+      addRoutes();
+      for (const path of ["/response", "/http-response"]) {
+        const res = await t.fetch(path);
+        expect(res.headers.get("x-own"), path).toBe("staged");
+        expect(res.headers.get("cache-control"), path).toBe("public, max-age=60");
+      }
+    });
+
+    it("replaces them when staged by the handler itself", async () => {
+      t.app.get("/", (event) => {
+        event.res.headers.set("cache-control", "public, max-age=60");
+        return new Response("hi", { headers: { "cache-control": "no-store" } });
+      });
+      const res = await t.fetch("/");
+      expect(res.headers.get("cache-control")).toBe("public, max-age=60");
+    });
+
+    it("appends Set-Cookie, Server-Timing and Vary", async () => {
+      t.app.use((event) => {
+        event.res.headers.append("set-cookie", "a=1");
+        event.res.headers.append("server-timing", "mw;dur=1");
+        event.res.headers.append("vary", "Accept");
+      });
+      t.app.get(
+        "/",
+        () =>
+          new Response("hi", {
+            headers: [
+              ["set-cookie", "b=2"],
+              ["server-timing", "db;dur=2"],
+              ["vary", "Origin"],
+            ],
+          }),
+      );
+      const res = await t.fetch("/");
+      expect(res.headers.getSetCookie()).toEqual(["b=2", "a=1"]);
+      expect(res.headers.get("server-timing")).toBe("db;dur=2, mw;dur=1");
+      expect(res.headers.get("vary")).toBe("Origin, Accept");
+    });
+
+    it("leaves them alone when staged after next() only as a default", async () => {
+      t.app.use(async (event, next) => {
+        const res = await next();
+        const own =
+          res instanceof Response || res instanceof HTTPResponse ? res.headers : undefined;
+        if (!own?.has("cache-control") && !event.res.headers.has("cache-control")) {
+          event.res.headers.set("cache-control", "public, max-age=60");
+        }
+        return res;
+      });
+      addRoutes();
+      t.app.get("/value", () => "hi");
+      t.app.get("/object", () => ({ headers: { "x-body": "1" } }));
+      t.app.get("/staged", (event) => {
+        event.res.headers.set("cache-control", "private");
+        return "hi";
+      });
+      for (const path of ["/response", "/http-response"]) {
+        const res = await t.fetch(path);
+        expect(res.headers.get("cache-control"), path).toBe("private, no-store");
+      }
+      for (const path of ["/value", "/object"]) {
+        const res = await t.fetch(path);
+        expect(res.headers.get("cache-control"), path).toBe("public, max-age=60");
+      }
+      const object = await t.fetch("/object");
+      expect(await object.json()).toEqual({ headers: { "x-body": "1" } });
+      const staged = await t.fetch("/staged");
+      expect(staged.headers.get("cache-control")).toBe("private");
+    });
   });
 });

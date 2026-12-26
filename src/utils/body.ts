@@ -25,9 +25,10 @@ export interface ReadBodyOptions {
  * Reads request body and tries to parse using JSON.parse or URLSearchParams.
  *
  * By default the body is parsed as JSON (falling back to URL-encoded parsing
- * when the `Content-Type` is `application/x-www-form-urlencoded`). Other body
- * types, such as `multipart/form-data`, must be opted into explicitly via
- * `options.type` and are never auto-detected from the request headers.
+ * when the `Content-Type` is `application/x-www-form-urlencoded`). Requests
+ * with `Content-Type: multipart/form-data` are rejected with
+ * `415 Unsupported Media Type` without reading the body unless `options.type`
+ * is set explicitly (for example `{ type: "formData" }`).
  *
  * @example
  * app.post("/", async (event) => {
@@ -46,11 +47,14 @@ export interface ReadBodyOptions {
  */
 export async function readBody<
   T,
-  _Event extends HTTPEvent = HTTPEvent,
-  _T = InferEventInput<"body", _Event, T>,
->(event: _Event, options?: ReadBodyOptions): Promise<undefined | _T> {
+  TEvent extends HTTPEvent = HTTPEvent,
+  TBody = InferEventInput<"body", TEvent, T>,
+>(event: TEvent, options?: ReadBodyOptions): Promise<undefined | TBody> {
   // Media types are case-insensitive (RFC 9110, section 8.3.1).
-  const contentType = (event.req.headers.get("content-type") || "").toLowerCase();
+  const mediaType = (event.req.headers.get("content-type") || "")
+    .split(";", 1)[0]
+    .trim()
+    .toLowerCase();
   const type = options?.type;
 
   // `formData` (multipart or url-encoded) is strictly opt-in: unlike JSON it
@@ -73,30 +77,35 @@ export async function readBody<
         message: "Invalid form data body",
       });
     }
-    return parseFormData(form) as _T;
+    return parseFormData(form) as TBody;
+  }
+
+  if (!type && mediaType === "multipart/form-data") {
+    throw new HTTPError({
+      status: 415,
+      statusText: "Unsupported Media Type",
+      message: "Multipart bodies are not supported",
+    });
   }
 
   const text = await event.req.text();
 
   // Text is returned verbatim, including an empty body as `""`.
   if (type === "text") {
-    return text as _T;
+    return text as TBody;
   }
 
   if (!text) {
     return undefined;
   }
 
-  if (
-    type === "urlencoded" ||
-    (!type && contentType.startsWith("application/x-www-form-urlencoded"))
-  ) {
-    return parseURLEncodedBody(text) as _T;
+  if (type === "urlencoded" || (!type && mediaType === "application/x-www-form-urlencoded")) {
+    return parseURLEncodedBody(text) as TBody;
   }
 
   // Default, and explicit `type: "json"`.
   try {
-    return JSON.parse(text) as _T;
+    return JSON.parse(text) as TBody;
   } catch {
     throw new HTTPError({
       status: 400,
@@ -106,22 +115,20 @@ export async function readBody<
   }
 }
 
-export async function readValidatedBody<Event extends HTTPEvent, S extends StandardSchemaV1>(
-  event: Event,
+export async function readValidatedBody<TEvent extends HTTPEvent, S extends StandardSchemaV1>(
+  event: TEvent,
   validate: S,
   options?: ReadBodyOptions & { onError?: (result: FailureResult) => ErrorDetails },
 ): Promise<InferOutput<S>>;
 export async function readValidatedBody<
-  Event extends HTTPEvent,
-  OutputT,
-  InputT = InferEventInput<"body", Event, OutputT>,
+  TEvent extends HTTPEvent,
+  TOutput,
+  TInput = InferEventInput<"body", TEvent, TOutput>,
 >(
-  event: Event,
-  validate: (data: InputT) => ValidateResult<OutputT> | Promise<ValidateResult<OutputT>>,
-  options?: ReadBodyOptions & {
-    onError?: () => ErrorDetails;
-  },
-): Promise<OutputT>;
+  event: TEvent,
+  validate: (data: TInput) => ValidateResult<TOutput> | Promise<ValidateResult<TOutput>>,
+  options?: ReadBodyOptions & { onError?: (result: FailureResult) => ErrorDetails },
+): Promise<TOutput>;
 /**
  * Tries to read the request body via `readBody`, then uses the provided validation schema or function and either throws a validation error or returns the result.
  *
@@ -166,7 +173,7 @@ export async function readValidatedBody<
  * });
  *
  * @param event The HTTPEvent passed by the handler.
- * @param validate The function to use for body validation. It will be called passing the read request body. If the result is not false, the parsed body will be returned.
+ * @param validate The function to use for body validation. It will be called passing the read request body. If it returns `true` or `undefined`, the parsed body will be returned. Any other value except `false` (including `null`) is returned as the result.
  * @param options Optional options. If provided, the `onError` function will be called with the validation issues if validation fails.
  * @throws If the validation function returns `false` or throws, a validation error will be thrown.
  * @return {*} The `Object`, `Array`, `String`, `Number`, `Boolean`, or `null` value corresponding to the request JSON body.

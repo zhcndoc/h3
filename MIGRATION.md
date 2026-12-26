@@ -75,9 +75,9 @@ H3 迁移到了全新的路由匹配引擎（[🌳 rou3](https://rou3.h3.dev/)�
 
 - 使用 `app.use("/path", handler)` 添加的中间件仅匹配 `/path`（不会匹配 `/path/foo/bar`）。如需匹配所有子路径，请改为使用 `app.use("/path/**", handler)`。
 - 每个 handler 中接收的 `event.path` 将是完整路径，不会省略前缀。请使用工具函数 `withBase(base, handler)` 构建带前缀的应用（示例：`withBase("/api", app.handler)`）。
-- **`router.add(path, method: Method | Method[])` 签名更改为 `router.add(method: Method, path)`。**
-- `router.use(path, handler)` 已废弃，请改用 `router.all(path, handler)`。
-- 不再支持 `app.use(() => handler, { lazy: true })`，请改用 `app.use(defineLazyEventHandler(() => handler), { lazy: true })`。
+- `router.add(path, handler, method?: Method | Method[])` 已移除，路由器功能现由 `H3` 提供。单方法路由请迁移到 `app.on(method, path, handler)`，也可以使用 `app.get(path, handler)` 等快捷方法。未指定方法的路由使用 `app.all(path, handler)`，方法数组则拆分为多次 `app.on(...)` 调用。
+- `router.use(path, handler)` 已移除。请改用 `app.all(path, handler)`。
+- `app.use(() => handler, { lazy: true })` 已停止支持。请改用 `app.use(defineLazyEventHandler(() => handler))`（参阅[惰性处理程序](/guide/basics/handler#lazy-handlers)）。
 - 不再支持 `app.use(["/path1", "/path2"], ...)` 与 `app.use("/path", [handler1, handler2])`，请使用多次 `app.use()` 代替。
 - 移除 `app.resolve(path)`。
 
@@ -128,7 +128,6 @@ H3 v2 废弃了一些老旧及别名工具。
 
 - `eventHandler`/`defineEventHandler`：迁移为 `defineHandler`（您也可以直接使用函数）。
 - `lazyEventHandler`：迁移为 `defineLazyEventHandler`。
-- `toEventHandler`：移除包装器。
 - `isEventHandler`：（移除）任何函数均可作为事件处理器。
 - `useBase`：迁移为 `withBase`。
 - `defineRequestMiddleware` 和 `defineResponseMiddleware` 已移除。
@@ -210,6 +209,5 @@ H3 v2 废弃了一些老旧及别名工具。
 - `H3Response`：迁移为原生 `Response`。
 - `MultiPartData`：迁移为原生 `FormData`。
 - `RouteNode`：迁移为 `RouterEntry`。
-- `CreateRouterOptions`：迁移为 `RouterOptions`。
 
 移除的类型导出包括：`WebEventContext`、`NodeEventContext`、`NodePromisifiedHandler`、`AppUse`、`Stack`、`InputLayer`、`InputStack`、`Layer`、`Matcher`、`PlainHandler`、`PlainRequest`、`PlainResponse`、`WebHandler`。

@@ -1,5 +1,5 @@
 import type { ServerRequest } from "srvx";
-import { H3Event } from "./event.ts";
+import { H3Event, type HTTPEvent } from "./event.ts";
 import { composeHandler } from "./middleware.ts";
 import { toError, toResponse } from "./response.ts";
 
@@ -16,23 +16,28 @@ import type {
 } from "./types/handler.ts";
 import type { StandardSchemaV1, InferOutput } from "./utils/internal/standard-schema.ts";
 import { NoHandler, type H3Core } from "./h3.ts";
-import { validatedRequest, validatedURL, type OnValidateError } from "./utils/internal/validate.ts";
+import {
+  validateHeaders,
+  validatedRequest,
+  validateQuery,
+  type OnValidateError,
+} from "./utils/internal/validate.ts";
 
 // --- event handler ---
 
 export function defineHandler<
-  Req extends EventHandlerRequest = EventHandlerRequest,
-  Res = EventHandlerResponse,
->(handler: EventHandler<Req, Res>): EventHandlerWithFetch<Req, Res>;
+  TRequest extends EventHandlerRequest = EventHandlerRequest,
+  TResponse = EventHandlerResponse,
+>(handler: EventHandler<TRequest, TResponse>): EventHandlerWithFetch<TRequest, TResponse>;
 
 export function defineHandler<
-  Req extends EventHandlerRequest = EventHandlerRequest,
-  Res = EventHandlerResponse,
->(def: EventHandlerObject<Req, Res>): EventHandlerWithFetch<Req, Res>;
+  TRequest extends EventHandlerRequest = EventHandlerRequest,
+  TResponse = EventHandlerResponse,
+>(def: EventHandlerObject<TRequest, TResponse>): EventHandlerWithFetch<TRequest, TResponse>;
 
 export function defineHandler(input: EventHandler | EventHandlerObject): EventHandlerWithFetch {
   if (typeof input === "function") {
-    return handlerWithFetch(input as EventHandler);
+    return handlerWithFetch(input);
   }
   const handler: EventHandler =
     input.handler ||
@@ -59,55 +64,126 @@ type QueryValues<T> = {
 };
 
 export type ValidatedRequest<
-  RequestBody extends StandardSchemaV1,
-  RequestHeaders extends StandardSchemaV1,
-  RequestQuery extends StandardSchemaV1,
+  TRequestBody extends StandardSchemaV1,
+  TRequestHeaders extends StandardSchemaV1,
+  TRequestQuery extends StandardSchemaV1,
 > = {
-  body: InferOutput<RequestBody>;
-  headers: StringHeaders<InferOutput<RequestHeaders>>;
-  query: QueryValues<InferOutput<RequestQuery>>;
+  body: InferOutput<TRequestBody>;
+  headers: StringHeaders<InferOutput<TRequestHeaders>>;
+  query: QueryValues<InferOutput<TRequestQuery>>;
+};
+
+type ValidateOptions<
+  TRequestBody extends StandardSchemaV1,
+  TRequestHeaders extends StandardSchemaV1,
+  TRequestQuery extends StandardSchemaV1,
+> = {
+  body?: TRequestBody;
+  headers?: TRequestHeaders;
+  query?: TRequestQuery;
+  onError?: OnValidateError;
+};
+
+type ValidatedHandlerDef<
+  TRequestBody extends StandardSchemaV1,
+  TRequestHeaders extends StandardSchemaV1,
+  TRequestQuery extends StandardSchemaV1,
+  TResponse extends EventHandlerResponse,
+> = Omit<EventHandlerObject, "handler"> & {
+  handler: EventHandler<ValidatedRequest<TRequestBody, TRequestHeaders, TRequestQuery>, TResponse>;
 };
 
 /**
  * @experimental defineValidatedHandler is an experimental feature and API may change.
  */
 export function defineValidatedHandler<
-  RequestBody extends StandardSchemaV1,
-  RequestHeaders extends StandardSchemaV1,
-  RequestQuery extends StandardSchemaV1,
-  Res extends EventHandlerResponse = EventHandlerResponse,
+  TRequestBody extends StandardSchemaV1,
+  TRequestHeaders extends StandardSchemaV1,
+  TRequestQuery extends StandardSchemaV1,
+  TResponse extends EventHandlerResponse = EventHandlerResponse,
 >(
-  def: Omit<EventHandlerObject, "handler"> & {
-    validate?: {
-      body?: RequestBody;
-      headers?: RequestHeaders;
-      query?: RequestQuery;
-      onError?: OnValidateError;
-    };
-    handler: EventHandler<ValidatedRequest<RequestBody, RequestHeaders, RequestQuery>, Res>;
+  def: ValidatedHandlerDef<TRequestBody, TRequestHeaders, TRequestQuery, TResponse> & {
+    validate: ValidateOptions<TRequestBody, TRequestHeaders, TRequestQuery>;
   },
-): EventHandlerWithFetch<ValidatedRequest<RequestBody, RequestHeaders, RequestQuery>, Res> {
+): EventHandlerWithFetch<
+  ValidatedRequest<TRequestBody, TRequestHeaders, TRequestQuery>,
+  Promise<Awaited<TResponse>>
+>;
+
+/**
+ * @experimental defineValidatedHandler is an experimental feature and API may change.
+ */
+export function defineValidatedHandler<
+  TRequestBody extends StandardSchemaV1,
+  TRequestHeaders extends StandardSchemaV1,
+  TRequestQuery extends StandardSchemaV1,
+  TResponse extends EventHandlerResponse = EventHandlerResponse,
+>(
+  def: ValidatedHandlerDef<TRequestBody, TRequestHeaders, TRequestQuery, TResponse> & {
+    validate?: undefined;
+  },
+): EventHandlerWithFetch<ValidatedRequest<TRequestBody, TRequestHeaders, TRequestQuery>, TResponse>;
+
+/**
+ * @experimental defineValidatedHandler is an experimental feature and API may change.
+ */
+export function defineValidatedHandler<
+  TRequestBody extends StandardSchemaV1,
+  TRequestHeaders extends StandardSchemaV1,
+  TRequestQuery extends StandardSchemaV1,
+  TResponse extends EventHandlerResponse = EventHandlerResponse,
+>(
+  def: ValidatedHandlerDef<TRequestBody, TRequestHeaders, TRequestQuery, TResponse> & {
+    validate?: ValidateOptions<TRequestBody, TRequestHeaders, TRequestQuery>;
+  },
+): EventHandlerWithFetch<
+  ValidatedRequest<TRequestBody, TRequestHeaders, TRequestQuery>,
+  TResponse | Promise<Awaited<TResponse>>
+>;
+
+export function defineValidatedHandler(
+  def: ValidatedHandlerDef<
+    StandardSchemaV1,
+    StandardSchemaV1,
+    StandardSchemaV1,
+    EventHandlerResponse
+  > & {
+    validate?: ValidateOptions<StandardSchemaV1, StandardSchemaV1, StandardSchemaV1>;
+  },
+): EventHandlerWithFetch<ValidatedRequest<StandardSchemaV1, StandardSchemaV1, StandardSchemaV1>> {
   if (!def.validate) {
-    return defineHandler(def) as any;
+    return defineHandler(def);
   }
   return defineHandler({
     ...def,
     handler: async function _validatedHandler(event) {
-      (event as any) /* readonly */.req = await validatedRequest(event.req, def.validate!);
-      (event as any) /* readonly */.url = await validatedURL(event.url, def.validate!);
-      return def.handler(event as any);
+      const validate = def.validate!;
+      if (validate.headers) {
+        const pending = validateHeaders(event.req, validate.headers, validate.onError);
+        if (pending) await pending;
+      }
+      if (validate.body) {
+        // `H3Event.req` is readonly to users; the validated request replaces it here.
+        (event as HTTPEvent).req = validatedRequest(event.req, validate);
+      }
+      if (validate.query) {
+        const pending = validateQuery(event.url, validate.query, validate.onError);
+        if (pending) await pending;
+      }
+
+      return def.handler(event);
     },
-  }) as any;
+  });
 }
 
 // --- handler .fetch ---
 
 function handlerWithFetch<
-  Req extends EventHandlerRequest = EventHandlerRequest,
-  Res = EventHandlerResponse,
->(handler: EventHandler<Req, Res>): EventHandlerWithFetch<Req, Res> {
+  TRequest extends EventHandlerRequest = EventHandlerRequest,
+  TResponse = EventHandlerResponse,
+>(handler: EventHandler<TRequest, TResponse>): EventHandlerWithFetch<TRequest, TResponse> {
   if ("fetch" in handler) {
-    return handler as EventHandlerWithFetch<Req, Res>;
+    return handler as EventHandlerWithFetch<TRequest, TResponse>;
   }
   return Object.assign(handler, {
     fetch: (req: ServerRequest | URL | string): Promise<Response> => {
@@ -117,7 +193,7 @@ function handlerWithFetch<
       if (req instanceof URL) {
         req = new Request(req);
       }
-      const event = new H3Event(req) as H3Event<Req>;
+      const event = new H3Event(req) as H3Event<TRequest>;
       try {
         return Promise.resolve(toResponse(handler(event), event));
       } catch (error: any) {
@@ -130,7 +206,7 @@ function handlerWithFetch<
 //  --- dynamic event handler ---
 
 export function dynamicEventHandler(initial?: EventHandler | FetchableObject): DynamicEventHandler {
-  let current: EventHandler | undefined = toEventHandler(initial);
+  let current = toEventHandler(initial);
   return Object.assign(
     defineHandler(function _dynamicEventHandler(event: H3Event) {
       return current?.(event);
@@ -147,38 +223,62 @@ export function dynamicEventHandler(initial?: EventHandler | FetchableObject): D
 
 type MaybePromise<T> = T | Promise<T>;
 
-export function defineLazyEventHandler<_RequestT extends EventHandlerRequest = EventHandlerRequest>(
-  loader: () => MaybePromise<HTTPHandler<_RequestT>>,
-): EventHandlerWithFetch<ResolvedRequest<_RequestT>> {
+/* @__NO_SIDE_EFFECTS__ */
+export function defineLazyEventHandler<TRequest extends EventHandlerRequest = EventHandlerRequest>(
+  loader: () => MaybePromise<HTTPHandler<TRequest>>,
+): EventHandlerWithFetch<ResolvedRequest<TRequest>> {
   let handler: EventHandler | undefined;
   let promise: Promise<EventHandler> | undefined;
+  const load = () =>
+    (promise = Promise.resolve(loader()).then(function resolveLazyHandler(r: any) {
+      const resolved = toEventHandler(r) || toEventHandler(r.default);
+      if (typeof resolved !== "function") {
+        throw new TypeError("Invalid lazy handler", { cause: { resolved: r } });
+      }
+      return (handler = resolved);
+    }));
+  // A failed load is never cached. Calls that joined someone else's pending load
+  // retry once with their own: on Cloudflare Workers, a load started by a
+  // request that was cancelled rejects in every other request awaiting it.
+  const run = (p: Promise<EventHandler>, event: H3Event, retry: boolean): Promise<unknown> =>
+    p.then(
+      (h) => h(event),
+      (error) => {
+        if (promise === p) {
+          promise = undefined;
+        }
+        if (!retry) {
+          throw error;
+        }
+        return run(promise || load(), event, false);
+      },
+    );
   return defineHandler(function lazyHandler(event) {
     return handler
       ? handler(event)
-      : (promise ??= Promise.resolve(loader()).then(function resolveLazyHandler(r: any) {
-          handler = toEventHandler(r) || toEventHandler(r.default);
-          if (typeof handler !== "function") {
-            throw new TypeError("Invalid lazy handler", { cause: { resolved: r } });
-          }
-          return handler;
-        })).then((r) => r(event));
+      : promise
+        ? run(promise, event, true)
+        : run(load(), event, false);
   });
 }
 
 // --- normalization utils ---
 
-export function toEventHandler<_RequestT extends EventHandlerRequest = EventHandlerRequest>(
-  handler: HTTPHandler<_RequestT> | undefined,
-): EventHandler<ResolvedRequest<_RequestT>> | undefined {
+export function toEventHandler<TRequest extends EventHandlerRequest = EventHandlerRequest>(
+  handler: HTTPHandler<TRequest> | undefined,
+): EventHandler<ResolvedRequest<TRequest>> | undefined {
   if (typeof handler === "function") {
-    return handler as EventHandler<ResolvedRequest<_RequestT>>;
+    return handler as EventHandler<ResolvedRequest<TRequest>>;
   }
-  if (typeof (handler as H3Core)?.handler === "function" && (handler as any).constructor?.["~h3"]) {
-    return (handler as H3Core).handler as EventHandler<ResolvedRequest<_RequestT>>;
+  if (
+    typeof (handler as H3Core)?.handler === "function" &&
+    ((handler as H3Core).constructor as Partial<Pick<typeof H3Core, "~h3">> | undefined)?.["~h3"]
+  ) {
+    return (handler as H3Core).handler as EventHandler<ResolvedRequest<TRequest>>;
   }
-  if (typeof (handler as FetchableObject)?.fetch === "function") {
-    return function _fetchHandler(event: H3Event) {
-      return (handler as FetchableObject).fetch!(event.req);
+  if (typeof handler?.fetch === "function") {
+    return function _fetchHandler(event) {
+      return handler.fetch(event.req);
     };
   }
 }

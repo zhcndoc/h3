@@ -16,6 +16,8 @@ import {
   readBody,
   readValidatedBody,
   getValidatedQuery,
+  getValidatedRouterParams,
+  getValidatedCookies,
   defineValidatedHandler,
   defineWebSocketHandler,
   defineLazyEventHandler,
@@ -23,6 +25,7 @@ import {
   toEventHandler,
   withBase,
   requireBasicAuth,
+  withCacheIsolation,
 } from "../../src/index.ts";
 import {
   appendHeaders,
@@ -56,6 +59,23 @@ describe("types", () => {
       });
       const response = handler({} as H3Event);
       expectTypeOf(response).toEqualTypeOf<{ foo: string }>();
+    });
+  });
+
+  it("passes issues to onError when a validation function returns false", () => {
+    defineHandler(async (event) => {
+      await readValidatedBody(event, () => false, {
+        onError: ({ issues }) => ({ message: issues[0]?.message }),
+      });
+      await getValidatedQuery(event, () => false, {
+        onError: ({ issues }) => ({ message: issues[0]?.message }),
+      });
+      await getValidatedRouterParams(event, () => false, {
+        onError: ({ issues }) => ({ message: issues[0]?.message }),
+      });
+      await getValidatedCookies(event, () => false, {
+        onError: ({ issues }) => ({ message: issues[0]?.message }),
+      });
     });
   });
 
@@ -178,6 +198,23 @@ describe("types", () => {
       expectTypeOf<UnvalidatedReq["body"]>().toBeUnknown();
       expectTypeOf<UnvalidatedReq["query"]>().toEqualTypeOf<{}>();
       expectTypeOf<UnvalidatedReq["headers"]>().toEqualTypeOf<{}>();
+    });
+
+    it("returns a promise only when validating", () => {
+      const unvalidated = defineValidatedHandler({ handler: () => "ok" });
+      expectTypeOf<ReturnType<typeof unvalidated>>().toEqualTypeOf<string>();
+
+      const validated = defineValidatedHandler({
+        validate: { body: z.object({ title: z.string() }) },
+        handler: () => "ok",
+      });
+      expectTypeOf<ReturnType<typeof validated>>().toEqualTypeOf<Promise<string>>();
+
+      const validatedAsync = defineValidatedHandler({
+        validate: { body: z.object({ title: z.string() }) },
+        handler: async () => "ok",
+      });
+      expectTypeOf<ReturnType<typeof validatedAsync>>().toEqualTypeOf<Promise<string>>();
     });
 
     it("handlers with a concrete request type can be registered on an app", () => {
@@ -539,5 +576,21 @@ describe("basicAuth context", () => {
         { username: string; password?: string; realm: string } | undefined
       >();
     });
+  });
+});
+
+describe("withCacheIsolation", () => {
+  // The wrapper is async, so a synchronous handler's result comes back as a Promise.
+  it("returns a Promise of the handler result", () => {
+    const isolated = withCacheIsolation(() => new Response("ok"));
+    expectTypeOf(isolated({} as H3Event)).toEqualTypeOf<Promise<Response>>();
+    expectTypeOf(withCacheIsolation(async () => "hello")({} as H3Event)).toEqualTypeOf<
+      Promise<string>
+    >();
+  });
+
+  it("keeps the properties of the wrapped handler", () => {
+    const handler = Object.assign(() => "hello", { invalidate: async () => {} });
+    expectTypeOf(withCacheIsolation(handler).invalidate).toEqualTypeOf<() => Promise<void>>();
   });
 });

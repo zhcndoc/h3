@@ -1,13 +1,13 @@
 <!-- NOTE: Keep this file updated as the project evolves. When making architectural changes, adding new patterns, or discovering important conventions, update the relevant sections. -->
 
-# H3 - 代理指南
+# H3 - Agent Guide
 
-H3（读作 /eɪtʃθriː/）是一个为高性能和可移植性打造的极简 HTTP 框架。目前处于 **v2** 版本——基于 **Web 标准原语**（Request、Response、URL、Headers）的重大重写。
+H3 (pronounced /eɪtʃθriː/) is a minimal HTTP framework built for high performance and portability. Currently on **v2** — a major rewrite based on **web standard primitives** (Request, Response, URL, Headers).
 
-## 快速参考
+## Quick Reference
 
 ```bash
-# 安装
+# Setup
 corepack enable && pnpm install
 
 # Development
@@ -21,51 +21,51 @@ pnpm bench:node             # node benchmarks
 pnpm bench:bun              # bun benchmarks
 ```
 
-## 架构
+## Architecture
 
-### 核心设计
+### Core Design
 
-- **优先 Web 标准**：基于原生 `Request`、`Response`、`URL`、`Headers`
-- **多运行时支持**：Node.js、Bun、Deno、Cloudflare Workers、Service Workers、浏览器
-- **极简核心**：2 个生产依赖（`rou3` 路由，`srvx` 服务器抽象）
-- **基于处理器**：可组合的处理器 + 中间件，无重度 class 模式
-- **类型安全**：全程严格的 TypeScript 泛型推断
+- **Web standards first**: Built on native `Request`, `Response`, `URL`, `Headers`
+- **Multi-runtime**: Node.js, Bun, Deno, Cloudflare Workers, Service Workers, browsers
+- **Minimal core**: 2 production deps (`rou3` for routing, `srvx` for server abstraction)
+- **Handler-based**: Composable handlers + middleware, no class-heavy patterns
+- **Type-safe**: Strict TypeScript with generic inference throughout
 
-### 关键类
+### Key Classes
 
-| 类            | 文件               | 作用                                                         |
-| ------------- | ------------------ | ------------------------------------------------------------ |
-| `H3`          | `src/h3.ts`        | 主应用类（继承 `H3Core`），添加路由方法（get/post/put/delete/...） |
-| `H3Event`     | `src/event.ts`     | 请求包装——用懒计算属性包装原生 Web `Request`（URL、上下文） |
-| `HTTPError`   | `src/error.ts`     | 带状态码、数据、头部的结构化 HTTP 错误                       |
-| `HTTPResponse`| `src/response.ts`  | 灵活的响应构建器                                             |
+| Class          | File              | Purpose                                                                           |
+| -------------- | ----------------- | --------------------------------------------------------------------------------- |
+| `H3`           | `src/h3.ts`       | Main app class (extends `H3Core`), adds routing methods (get/post/put/delete/...) |
+| `H3Event`      | `src/event.ts`    | Request wrapper — wraps web `Request` with lazy properties (URL, context)         |
+| `HTTPError`    | `src/error.ts`    | Structured HTTP error with status, data, headers                                  |
+| `HTTPResponse` | `src/response.ts` | Flexible response builder                                                         |
 
-### 请求流程
+### Request Flow
 
-1. 请求经过平台适配器进入（`src/_entries/*.ts`）
-2. `H3.fetch()` 根据 `Request` 创建 `H3Event`
-3. 执行全局 `onRequest` 钩子
-4. 执行匹配的中间件链（基于路由/方法）
-5. 路由处理器处理请求并返回值
-6. `toResponse()` 将返回值转换为 `Response`（自动处理 JSON、流、Blob、原始值）
-7. 运行全局 `onResponse` 钩子
+1. Request enters via platform adapter (`src/_entries/*.ts`)
+2. `H3.fetch()` creates `H3Event` from `Request`
+3. Global `onRequest` hooks run
+4. Middleware chain executes (matched by route/method)
+5. Route handler processes request, returns a value
+6. `toResponse()` converts return value → `Response` (auto-handles JSON, streams, blobs, primitives)
+7. Global `onResponse` hooks run
 
-## 项目结构
+## Project Structure
 
 ```
 src/
-├── index.ts              # 公共 API 导出
-├── h3.ts                 # H3Core + H3 类
+├── index.ts              # Public API exports
+├── h3.ts                 # H3Core + H3 classes
 ├── event.ts              # H3Event
 ├── handler.ts            # defineHandler, defineValidatedHandler, etc.
 ├── middleware.ts          # Middleware system
 ├── response.ts           # toResponse, HTTPResponse
 ├── error.ts              # HTTPError
-├── adapters.ts           # Web/Node 处理器适配器
-├── tracing.ts            # 跟踪插件（独立入口）
-├── types/                # 类型定义
-│   ├── h3.ts             # 应用类型（H3Config、H3Plugin、H3Route、HTTPMethod）
-│   ├── handler.ts        # 处理器类型（EventHandler、Middleware）
+├── adapters.ts           # Web/Node handler adapters
+├── tracing.ts            # Tracing plugin (separate entry point)
+├── types/                # Type definitions
+│   ├── h3.ts             # App types (H3Config, H3Plugin, H3Route, HTTPMethod)
+│   ├── handler.ts        # Handler types (EventHandler, Middleware)
 │   ├── context.ts        # H3EventContext
 │   ├── route-rules.ts    # RouteRules (shared, augmentable: merged rule options on event.context.routeRules)
 │   └── _utils.ts         # Internal type helpers
@@ -82,14 +82,14 @@ src/
 │   ├── json-rpc.ts       # defineJsonRpcHandler, defineJsonRpcWebSocketHandler
 │   ├── event-stream.ts   # createEventStream (SSE)
 │   ├── static.ts         # serveStatic
-│   ├── cache.ts          # handleCacheHeaders
-│   ├── middleware.ts     # onRequest、onResponse、onError、bodyLimit
+│   ├── cache.ts          # handleCacheHeaders, withCacheIsolation
+│   ├── middleware.ts      # onRequest, onResponse, onError, bodyLimit
 │   ├── route.ts          # defineRoute
 │   ├── base.ts           # withBase
-│   └── internal/         # 内部辅助（不导出）
-│       ├── auth.ts, body.ts, cors.ts, encoding.ts 等
-│       ├── iron-crypto.ts     # 会话封装加密
-│       ├── standard-schema.ts # 标准数据校验
+│   └── internal/         # Internal helpers (not exported)
+│       ├── auth.ts, body.ts, cors.ts, encoding.ts, ...
+│       ├── iron-crypto.ts    # Session sealing crypto
+│       ├── standard-schema.ts # Standard schema validation
 │       └── validate.ts
 ├── rules/                # Route rules (h3/rules subpath entries)
 │   ├── index.ts          # h3/rules — routeRules middleware, matchers, built-in handlers
@@ -111,8 +111,8 @@ src/
 │   ├── deno.ts           # Deno
 │   ├── cloudflare.ts     # Cloudflare Workers
 │   ├── service-worker.ts # Service Workers
-│   └── _common.ts        # 共享入口工具
-└── _deprecated.ts        # 弃用导出（v1 兼容）
+│   └── _common.ts        # Shared entry utilities
+└── _deprecated.ts        # Deprecated exports (v1 compat)
 
 test/
 ├── _setup.ts             # Test infrastructure (describeMatrix, setupWebTest, setupNodeTest)
@@ -123,55 +123,56 @@ test/
 └── fixture/              # Runtime-specific playground fixtures
 ```
 
-## 代码规范
+## Code Conventions
 
-### 风格
+### Style
 
-- **仅 ESM**——不使用 CommonJS
-- 所有导入路径显式 `.ts` 扩展名
-- **不使用桶文件**——直接从具体模块导入
-- 内部文件用 `_` 前缀（如 `_deprecated.ts`、`_entries/`、`_utils.ts`）
-- 内部辅助放在文件末尾或 `utils/internal/`
-- 文件尽量短小——目标少于 200 行，超出则拆分
-- 格式化工具：`oxfmt`（无配置，使用默认）
-- 代码风格检查：`oxlint`（启用 `unicorn`, `typescript`, `oxc` 插件）
+- **ESM only** — no CommonJS
+- **Explicit `.ts` extensions** in all import paths
+- **No barrel files** — import directly from specific modules
+- **Internal files** use `_` prefix (e.g., `_deprecated.ts`, `_entries/`, `_utils.ts`)
+- **Internal helpers** go at the end of files or in `utils/internal/`
+- **Short files** — aim for < 200 LoC per file, split when larger
+- **Options object** as second param for multi-arg functions
+- Formatting: `oxfmt` (no config, uses defaults)
+- Linting: `oxlint` with `unicorn`, `typescript`, `oxc` plugins
 
-### 命名
+### Naming
 
-- 符号常量使用 `k` 前缀（如 `kNotFound`、`kHandled`）
-- 私有/不可枚举属性使用 `~` 前缀
-- 真正的私有类字段使用 `#`
-- 工厂函数用 `define*()` 命名（如 `defineHandler`、`defineMiddleware`、`defineWebSocketHandler`）
-- 转换函数用 `to*()` 命名（如 `toResponse`、`toEventHandler`、`toWebHandler`）
-- 适配器函数用 `from*()` 命名（如 `fromWebHandler`、`fromNodeHandler`）
+- `k` prefix for symbol constants (`kNotFound`, `kHandled`)
+- `~` prefix for private/non-enumerable properties
+- `#` for truly private class fields
+- `define*()` for factory functions (`defineHandler`, `defineMiddleware`, `defineWebSocketHandler`)
+- `to*()` for conversion functions (`toResponse`, `toEventHandler`, `toWebHandler`)
+- `from*()` for adapter functions (`fromWebHandler`, `fromNodeHandler`)
 
 ### TypeScript
 
-- 严格模式 + `isolatedDeclarations` + `verbatimModuleSyntax`
-- `erasableSyntaxOnly: true`（不使用枚举和命名空间）
-- Target/module：`ESNext` / `NodeNext`
-- Lib：`["ESNext", "WebWorker", "DOM", "DOM.Iterable"]`
-- 大量泛型用于处理器的类型推断
+- Strict mode + `isolatedDeclarations` + `verbatimModuleSyntax`
+- `erasableSyntaxOnly: true` (no enums, no namespaces)
+- Target/module: `ESNext` / `NodeNext`
+- Lib: `["ESNext", "WebWorker", "DOM", "DOM.Iterable"]`
+- Heavy use of generics for type inference in handlers
 
-### 响应处理
+### Response Handling
 
-处理器直接返回值——无 `res.send()` 模式：
+Handlers return values directly — no `res.send()` pattern:
 
-- 返回 `string` → 文本响应
-- 返回 `object` → JSON 响应
-- 返回 `Response` / `HTTPResponse` → 直接响应
-- 返回 `ReadableStream` / `Blob` / `File` → 流响应
-- 返回 `kNotFound` 符号 → 404
-- 返回 `kHandled` 符号 → 已处理（SSE、WebSocket 等）
+- Return `string` → text response
+- Return `object` → JSON response
+- Return `Response` / `HTTPResponse` → direct response
+- Return `ReadableStream` / `Blob` / `File` → streamed response
+- Return `kNotFound` symbol → 404
+- Return `kHandled` symbol → already handled (SSE, WebSocket, etc.)
 
-## 测试
+## Testing
 
-### 框架
+### Framework
 
-- 使用 **Vitest** v4+ 和 **v8** 覆盖率
-- 矩阵测试：每个测试在 `web` 和 `node` 两个模式下均运行
+- **Vitest** v4+ with **v8** coverage
+- Matrix testing: every test runs in both `web` and `node` modes
 
-### 编写测试
+### Writing Tests
 
 ```typescript
 import { describeMatrix } from "./_setup.ts";
@@ -185,32 +186,32 @@ describeMatrix("feature name", (ctx, { it, expect }) => {
 });
 ```
 
-主要模式：
+Key patterns:
 
-- 用 `describeMatrix` 跨运行时测试
-- `ctx.app` 是每个测试一个新的 `H3` 实例（通过 `beforeEach` 创建）
-- `ctx.fetch` 处理 web/node 的 URL 解析
-- `ctx.errors` 追踪未处理错误（在 `afterEach` 自动断言）
-- 使用 `it.skipIf(ctx.target === "node")` 跳过特定运行时测试
+- Use `describeMatrix` for cross-runtime tests
+- `ctx.app` is a fresh `H3` instance per test (via `beforeEach`)
+- `ctx.fetch` handles URL resolution for both web/node
+- `ctx.errors` tracks unhandled errors (auto-asserted in `afterEach`)
+- Use `it.skipIf(ctx.target === "node")` for runtime-specific skips
 
-### 运行测试
+### Running Tests
 
 ```bash
-pnpm vitest run test/body.test.ts        # 单文件
-pnpm vitest run test/unit/               # 单元测试
-pnpm dev                                 # 监听模式（所有）
-pnpm test                                # 全套：lint + 类型检查 + 覆盖率
+pnpm vitest run test/body.test.ts        # single file
+pnpm vitest run test/unit/               # unit tests
+pnpm dev                                 # watch mode (all)
+pnpm test                                # full: lint + typecheck + coverage
 ```
 
-### 修复 Bug 流程
+### Bug Fix Workflow
 
-1. 编写回归测试，能重现该 Bug
-2. 确认测试**失败**前不改代码
-3. 修正实现（改动最小化）
-4. 确认测试**通过**
-5. 运行更广泛的测试套件，确保无回归
+1. Write regression test that reproduces the bug
+2. Confirm test **fails** before any code changes
+3. Fix the implementation (minimal change)
+4. Confirm test **passes**
+5. Run broader test suite for regressions
 
-## 构建
+## Build
 
 - **obuild** with Rolldown bundler
 - 6 platform entries + `tracing.ts` and the 4 `rules/*` entries as separate entries
@@ -218,7 +219,7 @@ pnpm test                                # 全套：lint + 类型检查 + 覆盖
 - Custom plugin strips comments (preserves `#/@` annotations)
 - Output: `dist/_entries/*.mjs` + `dist/*.d.mts`
 
-### 包导出
+### Package Exports
 
 ```
 h3           → auto-resolved by runtime (deno/bun/workerd/node/default)
@@ -235,7 +236,7 @@ h3/rules/proxy → `proxy` rule handler (pulls in proxyRequest)
 h3/rules/compiler → Build-time route rules codegen
 ```
 
-## 依赖
+## Dependencies
 
 | Dep       | Purpose                                                   |
 | --------- | --------------------------------------------------------- |
@@ -244,10 +245,10 @@ h3/rules/compiler → Build-time route rules codegen
 | `crossws` | WebSocket abstraction (optional peer dep)                 |
 | `ocache`  | Response caching for `h3/rules/cache` (optional peer dep) |
 
-## 贡献最佳实践
+## Best Practices for Contributing
 
-- 优先使用 Web 标准 API，避免运行时特定 API
-- 保持核心极简——新增工具，但不增加核心复杂度
-- 使用 `describeMatrix` 跨运行时测试
-- 处理器返回值，不直接修改响应对象
-- 使用 `defineHandler`/`defineMiddleware` 保证类型安全
+- Prefer web standard APIs over runtime-specific ones
+- Keep the core minimal — add utilities, not core complexity
+- Test across runtimes using `describeMatrix`
+- Return values from handlers instead of mutating responses
+- Use `defineHandler`/`defineMiddleware` for type safety

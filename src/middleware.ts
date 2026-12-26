@@ -61,10 +61,10 @@ function createMatcher(opts: MiddlewareOptions & { route?: string }) {
       return false;
     }
     if (params) {
-      event.context.middlewareParams = {
-        ...event.context.middlewareParams,
-        ...params,
-      };
+      // A lone spread takes V8's object clone fast path; spreading `undefined`
+      // first sends every copy through the slow generic path.
+      const prev = event.context.middlewareParams;
+      event.context.middlewareParams = prev ? { ...prev, ...params } : { ...params };
     }
     return true;
   };
@@ -161,11 +161,11 @@ function isUnhandledResponse(val: unknown) {
  */
 export function toMiddleware(input: HTTPHandler | Middleware | undefined): Middleware {
   let h = (input as H3Core).handler || (input as EventHandler | Middleware);
-  let isFunction: boolean = typeof h === "function";
+  let isFunction = typeof h === "function";
   if (!isFunction && typeof (input as FetchableObject)?.fetch === "function") {
     isFunction = true;
     h = function _fetchHandler(event: H3Event) {
-      return (input as FetchableObject).fetch!(event.req);
+      return (input as FetchableObject).fetch(event.req);
     };
   }
   if (!isFunction) {

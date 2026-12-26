@@ -15,7 +15,7 @@ import { H3, serveStatic } from "h3";
 
 const app = new H3();
 
-app.use("/public/**", (event) => {
+app.use("/**", (event) => {
   return serveStatic(event, {
     getContents: (id) => {
       // TODO
@@ -47,7 +47,7 @@ import { H3, serve, serveStatic } from "h3";
 
 const app = new H3();
 
-app.use("/public/**", (event) => {
+app.use("/**", (event) => {
   return serveStatic(event, {
     indexNames: ["/index.html"],
     getContents: (id) => readFile(join("public", id)),
@@ -69,3 +69,9 @@ serve(app);
 `getContents` 读取文件并返回其内容，非常简单。`getMeta` 使用 `fs.stat` 获取文件元数据。如果文件不存在或不是文件，返回 `undefined`。否则返回文件大小和最后修改时间。
 
 文件大小和最后修改时间用于生成 etag，以便如果文件自上次请求以来没有被修改，则发送 `304 Not Modified` 响应。这对于避免发送未更改的文件非常有用。
+> [!TIP]
+> `id` 是完整的请求路径。要在 `/public` 等前缀下提供目录内容，请用 `withBase` 包装该处理程序，先移除前缀：
+>
+> ```ts
+> app.use("/public/**", withBase("/public", (event) => serveStatic(event, { ... })));
+> ```
